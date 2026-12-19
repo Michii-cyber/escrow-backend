@@ -19,6 +19,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use escrow_chain::{ChainReader, ReleaseSigner};
 use escrow_db::{
     Db, Job,
+    housekeeping_metrics,
     job_metrics::{self, Outcome},
     jobs, sessions, webhooks,
 };
@@ -267,14 +268,7 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken) {
                 }
             }
             _ = alerts.tick() => run_alerts_tick(&w).await,
-            _ = housekeeping.tick() => {
-                let now = Utc::now();
-                let _ = sessions::purge_expired(&w.db.pool, now).await;
-                let _ = sessions::purge_challenges(&w.db.pool, now - ChronoDuration::days(1)).await;
-                let _ = jobs::purge_done(&w.db.pool, now - ChronoDuration::days(7)).await;
-                // rate-limit windows older than a day are never read again (the shared limiter counts per window)
-                let _ = escrow_db::rate_limits::prune(&w.db.pool, 86_400).await;
-            }
+            _ = housekeeping.tick() => run_housekeeping(&w.db, Utc::now()).await,
             _ = solvency.tick() => {
                 match run_solvency_checks(&w.db, w.chain.as_ref(), &w.alerts).await {
                     Ok(count) if count > 0 => tracing::info!(checks = count, "solvency checks completed"),
@@ -292,6 +286,36 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken) {
         }
     }
     flush_rpc_metrics_logged(&w.db).await;
+}
+
+/// One housekeeping pass (#341). Each step logs the rows it removed at info level, or its error at warn level with the
+/// step name, and adds to the shared counters behind `skillescrow_housekeeping_*` in `/metrics`. A failing step never
+/// stops the ones after it.
+pub async fn run_housekeeping(db: &Db, now: chrono::DateTime<Utc>) {
+    let pool = &db.pool;
+    let steps = [
+        ("sessions", sessions::purge_expired(pool, now).await),
+        ("wallet_challenges", sessions::purge_challenges(pool, now - ChronoDuration::days(1)).await),
+        ("jobs", jobs::purge_done(pool, now - ChronoDuration::days(7)).await),
+        // rate-limit windows older than a day are never read again (the shared limiter counts per window)
+        ("rate_limits", escrow_db::rate_limits::prune(pool, 86_400).await),
+    ];
+    for (step, result) in steps {
+        let saved = match &result {
+            Ok(rows) => {
+                tracing::info!(step, rows_purged = rows, "housekeeping step done");
+                housekeeping_metrics::record_success(pool, step, *rows).await
+            }
+            Err(e) => {
+                tracing::warn!(step, error = %e, "housekeeping step failed");
+                housekeeping_metrics::record_failure(pool, step).await
+            }
+        };
+        // best effort: losing a sample must never affect housekeeping
+        if let Err(e) = saved {
+            tracing::warn!(step, error = %e, "could not save housekeeping metrics");
+        }
+    }
 }
 
 pub async fn run_alerts_tick(w: &WorkerDeps) {
