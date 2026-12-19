@@ -12,6 +12,9 @@
 #   E2E_GITHUB_CLIENT_SECRET     sandbox GitHub App OAuth client secret
 #
 # Repository variable: E2E_ENABLED=true turns the job on. It stays off until `escrowd e2e` is merged.
+#
+# A failed run opens (or comments on) one tracking issue labelled `e2e-nightly`, with the tail of the e2e log
+# (#386). The next green run comments on it and closes it.
 name: e2e-nightly
 
 on:
@@ -21,6 +24,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   e2e:
@@ -49,7 +53,16 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-
       - run: rustup show active-toolchain || rustup toolchain install
       - name: Merge-to-payout on testnet
-        run: cargo run --locked -p escrowd -- e2e
+        run: |
+          set -o pipefail
+          cargo run --locked -p escrowd -- e2e 2>&1 | tee e2e.log
+      - name: Keep the log for the tracking issue
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2e-log
+          path: e2e.log
+          if-no-files-found: ignore
 
   eval:
     runs-on: ubuntu-latest
@@ -80,3 +93,59 @@ jobs:
         with:
           name: eval-junit
           path: eval-junit.xml
+
+  tracking-issue:
+    # One issue tracks the nightly run: opened or updated on failure, closed on the next green run (#386).
+    needs: [e2e, eval]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      LABEL: e2e-nightly
+    steps:
+      - name: Download the e2e log
+        if: needs.e2e.result == 'failure'
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: e2e-log
+      - name: Open or update the tracking issue
+        if: needs.e2e.result == 'failure' || needs.eval.result == 'failure'
+        env:
+          E2E_RESULT: ${{ needs.e2e.result }}
+          EVAL_RESULT: ${{ needs.eval.result }}
+        run: |
+          gh label create "$LABEL" --color B60205 --description "Nightly testnet e2e or eval run is failing" 2>/dev/null || true
+          {
+            echo "The nightly run failed: [run]($RUN_URL)."
+            echo
+            echo "- e2e (merge-to-payout on testnet): \`$E2E_RESULT\`"
+            echo "- eval (AI reviewer): \`$EVAL_RESULT\`"
+            if [ -f e2e.log ]; then
+              echo
+              echo "<details><summary>Last 60 lines of the e2e log</summary>"
+              echo
+              echo "~~~~text"
+              tail -n 60 e2e.log | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | cut -c1-400 | tail -c 50000
+              echo "~~~~"
+              echo "</details>"
+            fi
+          } > body.md
+          number=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file body.md
+          else
+            gh issue create --label "$LABEL" --title "Nightly e2e run is failing" --body-file body.md
+          fi
+      - name: Close the tracking issue after a green run
+        if: needs.e2e.result != 'failure' && needs.eval.result != 'failure' && (needs.e2e.result == 'success' || needs.eval.result == 'success')
+        run: |
+          number=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue close "$number" --comment "The nightly run is green again: $RUN_URL"
+          fi
