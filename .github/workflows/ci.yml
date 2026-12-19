@@ -38,6 +38,33 @@ jobs:
       - name: Contract error table matches the pinned escrow-contracts errors.rs
         run: cargo test -p escrow-core --test contract_errors_sync --locked
 
+  docs:
+    # Broken intra-doc links and other rustdoc warnings fail the build (#387). Run locally with `make doc`.
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo doc --workspace --no-deps --locked
+
+  unused-deps:
+    # Unused dependencies slow builds and widen the audit surface (#388). To keep a dependency that only a macro or
+    # a feature needs, list it under `[package.metadata.cargo-machete] ignored = ["name"]` in that crate's Cargo.toml.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: cargo install cargo-machete --locked --version 0.10.1
+      - run: cargo machete
+
   typescript:
     runs-on: ubuntu-latest
     steps:
