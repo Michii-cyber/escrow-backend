@@ -226,6 +226,23 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '429': { $ref: '#/components/responses/Error' }
+  /me:
+    delete:
+      tags: [Me]
+      summary: Delete your account
+      description: >-
+        Needs a sign-in within the last 15 minutes (`403 reauth_required` otherwise). Refused with `409 account_in_use`
+        while you have an open bounty you funded, an unpaid payout or an open dispute. Otherwise unlinks your wallet,
+        signs you out everywhere, removes your wallet challenges and webhook subscriptions, and anonymises your
+        account (login `deleted-<short id>`, no avatar). Payouts and disputes keep pointing at the anonymised account.
+        Writes a `user.deleted` audit entry. Limited to 5 mutations per user or IP per window.
+      security: [{ sessionCookie: [], csrf: [] }]
+      responses:
+        '200': { description: Deleted; the session cookie is cleared, content: { application/json: { schema: { $ref: '#/components/schemas/Ok' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
   /me/earnings:
     get:
       tags: [Me]

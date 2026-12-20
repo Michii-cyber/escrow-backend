@@ -49,7 +49,14 @@ Secrets never appear in logs or `Debug` output.
 | `REMINDER_INTERVAL_SECS` | `3600` | How often refund reminders are sent, `60`–`86400` seconds. `0` is a start-up error. |
 | `ALERT_INTERVAL_SECS` | `60` | How often the worker's alert checks run, `5`–`3600` seconds. `0` is a start-up error. |
 | `MERGE_RECOVERY_INTERVAL_SECS` | `600` | How often open linked PRs are re-checked on GitHub for a merge whose webhook was missed, `30`–`86400` seconds. `0` is a start-up error. |
-| `HOUSEKEEPING_INTERVAL_SECS` | `21600` | How often expired sessions, finished jobs and old rate-limit windows are purged, `60`–`604800` seconds. `0` is a start-up error. |
+| `HOUSEKEEPING_INTERVAL_SECS` | `21600` | How often old rate-limit windows are purged, `60`–`604800` seconds. `0` is a start-up error. |
+| `RETENTION_INTERVAL_SECS` | `86400` | How often the worker runs the data retention pass (#18), `3600`–`604800` seconds. `escrowd prune` runs the same pass on demand. |
+| `RETENTION_WEBHOOK_DELIVERIES_DAYS` | `30` | Webhook deliveries processed without an error are deleted this many days after they arrived, `1`–`3650`. Failed and queued deliveries are kept. |
+| `RETENTION_DONE_JOBS_DAYS` | `14` | Finished jobs are deleted this many days after they finished, `1`–`3650`. |
+| `RETENTION_DEAD_JOBS_DAYS` | `90` | Jobs that gave up are deleted this many days after they died, `1`–`3650`. |
+| `RETENTION_EXPIRED_SESSIONS_DAYS` | `7` | Sessions and wallet challenges are deleted this many days after they expired, `1`–`3650`. |
+| `RETENTION_AI_REVIEWS_DAYS` | `180` | AI reviews are deleted this many days after they were made, once every bounty their PR is linked to is closed and paid and none was disputed, `1`–`3650`. |
+| `RETENTION_BATCH_SIZE` | `1000` | Most rows one retention `DELETE` removes; each step repeats until a batch comes back short, `1`–`100000`. |
 
 Job execution is also bounded: a job that runs longer than its per-kind limit (150 s for webhooks, 170 s for AI reviews, 60 s for everything else, all below the 180 s lease) is cancelled and retried with backoff as a transient failure (`job kind … timed out after …s`) instead of holding its lease until a second worker runs it again.
 | `EXPLORER_TX_URL_TEMPLATE` | by network | Must contain `{hash}`. Used in "Paid …" comments. |

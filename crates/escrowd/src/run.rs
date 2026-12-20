@@ -68,6 +68,7 @@ pub async fn worker(rt: &Runtime, stop: CancellationToken) -> Result<()> {
         alerts: Duration::from_secs(rt.cfg.alert_interval_secs),
         merge_recovery: Duration::from_secs(rt.cfg.merge_recovery_interval_secs),
         housekeeping: Duration::from_secs(rt.cfg.housekeeping_interval_secs),
+        retention: rt.cfg.retention,
     };
     tasks.spawn(worker::run_periodic(deps, stop.clone(), intervals));
     tracing::info!("worker running");
@@ -87,6 +88,34 @@ pub async fn reindex(rt: Runtime, from_ledger: u32) -> Result<()> {
         if r.cursor_reset { " (cursor was outside the RPC's retention window)" } else { "" }
     );
     Ok(())
+}
+
+/// `escrowd prune` (#18): one retention pass now, with the configured windows. Prints the rows removed per step and
+/// fails when any step failed, after running the others.
+pub async fn prune(rt: Runtime, json_output: bool) -> Result<()> {
+    let report = worker::run_retention(&rt.db, chrono::Utc::now(), &rt.cfg.retention).await;
+    let failed: Vec<&str> = report.iter().filter(|(_, r)| r.is_err()).map(|(step, _)| *step).collect();
+    if json_output {
+        let steps: serde_json::Map<String, serde_json::Value> = report
+            .iter()
+            .map(|(step, r)| {
+                let v = match r {
+                    Ok(rows) => serde_json::json!({ "rowsPurged": rows }),
+                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                };
+                ((*step).to_string(), v)
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&steps)?);
+    } else {
+        for (step, r) in &report {
+            match r {
+                Ok(rows) => println!("{step}: {rows} row(s) removed"),
+                Err(e) => println!("{step}: failed: {e}"),
+            }
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(anyhow::anyhow!("retention step(s) failed: {}", failed.join(", "))) }
 }
 
 pub async fn reconcile(rt: Runtime, dry_run: bool, apply: bool, json_output: bool) -> Result<()> {

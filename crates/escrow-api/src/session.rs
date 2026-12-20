@@ -51,6 +51,15 @@ pub async fn require_user(s: &AppState, h: &HeaderMap, mutating: bool) -> ApiRes
     Ok(Authed { user, session_id: sid })
 }
 
+/// How recent a sign-in must be for an irreversible account action such as `DELETE /me` (#18).
+pub const RECENT_SIGN_IN_MINUTES: i64 = 15;
+
+/// `true` when this session was created (its user signed in) within the last [`RECENT_SIGN_IN_MINUTES`].
+pub async fn signed_in_recently(db: &Db, session_id: &str, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    let created = sessions::created_at(&db.pool, &hash_session_id(session_id)).await?;
+    Ok(created.is_some_and(|t| now - t <= Duration::minutes(RECENT_SIGN_IN_MINUTES)))
+}
+
 pub async fn destroy(db: &Db, session_id: &str) -> Result<(), sqlx::Error> {
     sessions::delete(&db.pool, &hash_session_id(session_id)).await
 }

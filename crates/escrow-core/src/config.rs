@@ -22,6 +22,12 @@ pub const MIN_MERGE_RECOVERY_INTERVAL_SECS: u64 = 30;
 pub const MAX_MERGE_RECOVERY_INTERVAL_SECS: u64 = 86_400;
 pub const MIN_HOUSEKEEPING_INTERVAL_SECS: u64 = 60;
 pub const MAX_HOUSEKEEPING_INTERVAL_SECS: u64 = 604_800;
+/// Bounds for the data retention settings (#18). A window of at least a day keeps a typo from wiping live rows;
+/// the batch cap keeps one DELETE short enough not to hold locks for long.
+pub const MAX_RETENTION_DAYS: u32 = 3650;
+pub const MAX_RETENTION_BATCH_SIZE: u32 = 100_000;
+pub const MIN_RETENTION_INTERVAL_SECS: u64 = 3600;
+pub const MAX_RETENTION_INTERVAL_SECS: u64 = 604_800;
 /// Just under the Stellar RPC default history retention (120,960 ledgers, about 7 days): starting at
 /// exactly the window's edge would already be out of range by the time the request arrives.
 pub const MAX_INDEXER_LOOKBACK_LEDGERS: u32 = 120_000;
@@ -102,7 +108,48 @@ pub const ENV_VARS: &[&str] = &[
     "ALERT_INTERVAL_SECS",
     "MERGE_RECOVERY_INTERVAL_SECS",
     "HOUSEKEEPING_INTERVAL_SECS",
+    "RETENTION_WEBHOOK_DELIVERIES_DAYS",
+    "RETENTION_DONE_JOBS_DAYS",
+    "RETENTION_DEAD_JOBS_DAYS",
+    "RETENTION_EXPIRED_SESSIONS_DAYS",
+    "RETENTION_AI_REVIEWS_DAYS",
+    "RETENTION_BATCH_SIZE",
+    "RETENTION_INTERVAL_SECS",
 ];
+
+/// Data retention (#18): how long finished rows are kept before `escrowd prune` and the worker's daily pass
+/// delete them, and the most rows one DELETE statement may remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    /// Webhook deliveries processed without error (default 30 days after receipt).
+    pub webhook_deliveries_days: u32,
+    /// Jobs in `done` (default 14 days after they finished).
+    pub done_jobs_days: u32,
+    /// Jobs in `dead` (default 90 days after they gave up).
+    pub dead_jobs_days: u32,
+    /// Sessions and wallet challenges (default 7 days after they expired).
+    pub expired_sessions_days: u32,
+    /// AI reviews of PRs whose bounties are all closed (default 180 days after the review).
+    pub ai_reviews_days: u32,
+    /// Rows removed per DELETE statement (default 1000).
+    pub batch_size: u32,
+    /// How often the worker runs the retention pass (seconds, default 86400).
+    pub interval_secs: u64,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            webhook_deliveries_days: 30,
+            done_jobs_days: 14,
+            dead_jobs_days: 90,
+            expired_sessions_days: 7,
+            ai_reviews_days: 180,
+            batch_size: 1000,
+            interval_secs: 86_400,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
@@ -232,6 +279,8 @@ pub struct Config {
     pub merge_recovery_interval_secs: u64,
     /// How often expired sessions, old jobs and stale rate-limit windows are purged (seconds, default 21600).
     pub housekeeping_interval_secs: u64,
+    /// Data retention windows and batch size (#18).
+    pub retention: Retention,
     pub review_debounce_secs: u64,
     /// believe `X-Forwarded-For` (only when behind a reverse proxy you control)
     pub trust_proxy: bool,
@@ -773,6 +822,26 @@ impl Config {
                 21_600u64,
                 MIN_HOUSEKEEPING_INTERVAL_SECS..=MAX_HOUSEKEEPING_INTERVAL_SECS,
             ),
+            retention: {
+                let d = Retention::default();
+                Retention {
+                    webhook_deliveries_days: r.number_in(
+                        "RETENTION_WEBHOOK_DELIVERIES_DAYS",
+                        d.webhook_deliveries_days,
+                        1..=MAX_RETENTION_DAYS,
+                    ),
+                    done_jobs_days: r.number_in("RETENTION_DONE_JOBS_DAYS", d.done_jobs_days, 1..=MAX_RETENTION_DAYS),
+                    dead_jobs_days: r.number_in("RETENTION_DEAD_JOBS_DAYS", d.dead_jobs_days, 1..=MAX_RETENTION_DAYS),
+                    expired_sessions_days: r.number_in("RETENTION_EXPIRED_SESSIONS_DAYS", d.expired_sessions_days, 1..=MAX_RETENTION_DAYS),
+                    ai_reviews_days: r.number_in("RETENTION_AI_REVIEWS_DAYS", d.ai_reviews_days, 1..=MAX_RETENTION_DAYS),
+                    batch_size: r.number_in("RETENTION_BATCH_SIZE", d.batch_size, 1..=MAX_RETENTION_BATCH_SIZE),
+                    interval_secs: r.number_in(
+                        "RETENTION_INTERVAL_SECS",
+                        d.interval_secs,
+                        MIN_RETENTION_INTERVAL_SECS..=MAX_RETENTION_INTERVAL_SECS,
+                    ),
+                }
+            },
             review_debounce_secs: r.number_in("REVIEW_DEBOUNCE_SECS", 300u64, 0..=MAX_REVIEW_DEBOUNCE_SECS),
             trust_proxy: matches!(r.raw("TRUST_PROXY"), Some("1" | "true")),
             trust_proxy_hops: {
@@ -852,6 +921,7 @@ impl Config {
             alert_interval_secs,
             merge_recovery_interval_secs,
             housekeeping_interval_secs,
+            retention,
             review_debounce_secs,
             trust_proxy,
             trust_proxy_hops,
@@ -929,6 +999,18 @@ impl Config {
             ("alert_interval_secs", json!(alert_interval_secs)),
             ("merge_recovery_interval_secs", json!(merge_recovery_interval_secs)),
             ("housekeeping_interval_secs", json!(housekeeping_interval_secs)),
+            (
+                "retention",
+                json!({
+                    "webhook_deliveries_days": retention.webhook_deliveries_days,
+                    "done_jobs_days": retention.done_jobs_days,
+                    "dead_jobs_days": retention.dead_jobs_days,
+                    "expired_sessions_days": retention.expired_sessions_days,
+                    "ai_reviews_days": retention.ai_reviews_days,
+                    "batch_size": retention.batch_size,
+                    "interval_secs": retention.interval_secs,
+                }),
+            ),
             ("review_debounce_secs", json!(review_debounce_secs)),
             ("trust_proxy", json!(trust_proxy)),
             ("trust_proxy_hops", json!(trust_proxy_hops)),
@@ -1311,6 +1393,13 @@ mod tests {
             ("ALERT_INTERVAL_SECS", MIN_ALERT_INTERVAL_SECS, MAX_ALERT_INTERVAL_SECS),
             ("MERGE_RECOVERY_INTERVAL_SECS", MIN_MERGE_RECOVERY_INTERVAL_SECS, MAX_MERGE_RECOVERY_INTERVAL_SECS),
             ("HOUSEKEEPING_INTERVAL_SECS", MIN_HOUSEKEEPING_INTERVAL_SECS, MAX_HOUSEKEEPING_INTERVAL_SECS),
+            ("RETENTION_WEBHOOK_DELIVERIES_DAYS", 1, u64::from(MAX_RETENTION_DAYS)),
+            ("RETENTION_DONE_JOBS_DAYS", 1, u64::from(MAX_RETENTION_DAYS)),
+            ("RETENTION_DEAD_JOBS_DAYS", 1, u64::from(MAX_RETENTION_DAYS)),
+            ("RETENTION_EXPIRED_SESSIONS_DAYS", 1, u64::from(MAX_RETENTION_DAYS)),
+            ("RETENTION_AI_REVIEWS_DAYS", 1, u64::from(MAX_RETENTION_DAYS)),
+            ("RETENTION_BATCH_SIZE", 1, u64::from(MAX_RETENTION_BATCH_SIZE)),
+            ("RETENTION_INTERVAL_SECS", MIN_RETENTION_INTERVAL_SECS, MAX_RETENTION_INTERVAL_SECS),
             ("USER_TX_VALID_SECS", MIN_USER_TX_VALID_SECS, MAX_USER_TX_VALID_SECS),
         ] {
             for ok in [min, max] {
@@ -1335,6 +1424,24 @@ mod tests {
             let e = Config::from_map(&with(&[(key, "0")])).unwrap_err().to_string();
             assert!(e.contains(key), "{key}=0: {e}");
         }
+    }
+
+    #[test]
+    fn retention_defaults_match_the_policy() {
+        let c = Config::from_map(&with(&[])).unwrap();
+        assert_eq!(c.retention, Retention::default());
+        assert_eq!(
+            (
+                c.retention.webhook_deliveries_days,
+                c.retention.done_jobs_days,
+                c.retention.dead_jobs_days,
+                c.retention.expired_sessions_days,
+                c.retention.ai_reviews_days,
+            ),
+            (30, 14, 90, 7, 180)
+        );
+        let c = Config::from_map(&with(&[("RETENTION_DONE_JOBS_DAYS", "3"), ("RETENTION_BATCH_SIZE", "50")])).unwrap();
+        assert_eq!((c.retention.done_jobs_days, c.retention.batch_size), (3, 50));
     }
 
     #[test]
