@@ -63,7 +63,13 @@ pub async fn worker(rt: &Runtime, stop: CancellationToken) -> Result<()> {
     }
 
     tasks.spawn(worker::run_queue(deps.clone(), stop.clone(), rt.cfg.worker_concurrency, Duration::from_millis(500)));
-    tasks.spawn(worker::run_periodic(deps, stop.clone()));
+    let intervals = worker::PeriodicIntervals {
+        reminders: Duration::from_secs(rt.cfg.reminder_interval_secs),
+        alerts: Duration::from_secs(rt.cfg.alert_interval_secs),
+        merge_recovery: Duration::from_secs(rt.cfg.merge_recovery_interval_secs),
+        housekeeping: Duration::from_secs(rt.cfg.housekeeping_interval_secs),
+    };
+    tasks.spawn(worker::run_periodic(deps, stop.clone(), intervals));
     tracing::info!("worker running");
     while tasks.join_next().await.is_some() {}
     Ok(())

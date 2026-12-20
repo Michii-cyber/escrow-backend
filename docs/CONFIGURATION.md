@@ -46,6 +46,12 @@ Secrets never appear in logs or `Debug` output.
 | `INDEXER_START_LEDGER` | none | Where a brand-new database starts reading events. Best: the contract's deployment ledger. Must be a whole number (a ledger sequence, `0`–`4294967295`); anything else, such as `12o45`, is a start-up error rather than being ignored. |
 | `INDEXER_LOOKBACK_LEDGERS` | `1000` | If no start ledger: begin this many ledgers behind the tip. `0`–`120000`: just under the Stellar RPC default retention of 120,960 ledgers (about 7 days). Your provider may keep less. |
 | `INDEXER_INTERVAL_SECS` | `5` | Poll interval, `1`–`3600` seconds. |
+| `REMINDER_INTERVAL_SECS` | `3600` | How often refund reminders are sent, `60`–`86400` seconds. `0` is a start-up error. |
+| `ALERT_INTERVAL_SECS` | `60` | How often the worker's alert checks run, `5`–`3600` seconds. `0` is a start-up error. |
+| `MERGE_RECOVERY_INTERVAL_SECS` | `600` | How often open linked PRs are re-checked on GitHub for a merge whose webhook was missed, `30`–`86400` seconds. `0` is a start-up error. |
+| `HOUSEKEEPING_INTERVAL_SECS` | `21600` | How often expired sessions, finished jobs and old rate-limit windows are purged, `60`–`604800` seconds. `0` is a start-up error. |
+
+Job execution is also bounded: a job that runs longer than its per-kind limit (150 s for webhooks, 170 s for AI reviews, 60 s for everything else, all below the 180 s lease) is cancelled and retried with backoff as a transient failure (`job kind … timed out after …s`) instead of holding its lease until a second worker runs it again.
 | `EXPLORER_TX_URL_TEMPLATE` | by network | Must contain `{hash}`. Used in "Paid …" comments. |
 
 ## GitHub App (all five, or none)

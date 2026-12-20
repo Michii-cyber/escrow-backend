@@ -13,6 +13,9 @@ pub enum EngineError {
     Chain(#[from] ChainError),
     #[error("payout: {0}")]
     Payout(#[from] PayoutError),
+    /// The handler did not finish within its per-kind limit (#344). The job is retried like any transient failure.
+    #[error("{0}")]
+    Timeout(String),
     #[error("bad webhook payload: {0}")]
     Payload(String),
     #[error("{0}")]
@@ -31,7 +34,7 @@ impl EngineError {
     /// Worth retrying later. A bad payload or a permission failure will fail the same way next time.
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Db(_) => true,
+            Self::Db(_) | Self::Timeout(_) => true,
             Self::Github(e) => e.is_transient(),
             Self::Chain(e) => e.is_transient(),
             Self::Payout(PayoutError::Db(_) | PayoutError::Transient(_)) => true,

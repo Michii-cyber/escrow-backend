@@ -32,6 +32,8 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - name: Migration versions are unique
         run: bash scripts/check-migration-versions.sh
+      - name: .env.example and the config loader agree
+        run: bash scripts/check-env-example.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked

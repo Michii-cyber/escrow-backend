@@ -12,6 +12,16 @@ pub const JOB_LEASE_SECS: u64 = 180;
 /// At this limit the recommended pool is 69 connections, inside Postgres's default `max_connections` of 100.
 pub const MAX_WORKER_CONCURRENCY: usize = 32;
 pub const MAX_INDEXER_INTERVAL_SECS: u64 = 3600;
+/// Bounds (seconds) for the worker's periodic loops (#342). The floors keep a typo such as `0` from turning a
+/// loop into a busy spin; the ceilings keep a loop from going silent for longer than the thing it guards.
+pub const MIN_REMINDER_INTERVAL_SECS: u64 = 60;
+pub const MAX_REMINDER_INTERVAL_SECS: u64 = 86_400;
+pub const MIN_ALERT_INTERVAL_SECS: u64 = 5;
+pub const MAX_ALERT_INTERVAL_SECS: u64 = 3600;
+pub const MIN_MERGE_RECOVERY_INTERVAL_SECS: u64 = 30;
+pub const MAX_MERGE_RECOVERY_INTERVAL_SECS: u64 = 86_400;
+pub const MIN_HOUSEKEEPING_INTERVAL_SECS: u64 = 60;
+pub const MAX_HOUSEKEEPING_INTERVAL_SECS: u64 = 604_800;
 /// Just under the Stellar RPC default history retention (120,960 ledgers, about 7 days): starting at
 /// exactly the window's edge would already be out of range by the time the request arrives.
 pub const MAX_INDEXER_LOOKBACK_LEDGERS: u32 = 120_000;
@@ -88,6 +98,10 @@ pub const ENV_VARS: &[&str] = &[
     "INDEXER_START_LEDGER",
     "INDEXER_INTERVAL_SECS",
     "INDEXER_LOOKBACK_LEDGERS",
+    "REMINDER_INTERVAL_SECS",
+    "ALERT_INTERVAL_SECS",
+    "MERGE_RECOVERY_INTERVAL_SECS",
+    "HOUSEKEEPING_INTERVAL_SECS",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +224,14 @@ pub struct Config {
     pub user_tx_valid_secs: u64,
     pub indexer_interval_secs: u64,
     pub indexer_lookback_ledgers: u32,
+    /// How often refund reminders are sent (seconds, default 3600).
+    pub reminder_interval_secs: u64,
+    /// How often the alert checks run (seconds, default 60).
+    pub alert_interval_secs: u64,
+    /// How often open linked PRs are re-checked for a missed merge webhook (seconds, default 600).
+    pub merge_recovery_interval_secs: u64,
+    /// How often expired sessions, old jobs and stale rate-limit windows are purged (seconds, default 21600).
+    pub housekeeping_interval_secs: u64,
     pub review_debounce_secs: u64,
     /// believe `X-Forwarded-For` (only when behind a reverse proxy you control)
     pub trust_proxy: bool,
@@ -739,6 +761,22 @@ impl Config {
             user_tx_valid_secs,
             indexer_interval_secs: r.number_in("INDEXER_INTERVAL_SECS", 5u64, 1..=MAX_INDEXER_INTERVAL_SECS),
             indexer_lookback_ledgers: r.number_in("INDEXER_LOOKBACK_LEDGERS", 1000u32, 0..=MAX_INDEXER_LOOKBACK_LEDGERS),
+            reminder_interval_secs: r.number_in(
+                "REMINDER_INTERVAL_SECS",
+                3600u64,
+                MIN_REMINDER_INTERVAL_SECS..=MAX_REMINDER_INTERVAL_SECS,
+            ),
+            alert_interval_secs: r.number_in("ALERT_INTERVAL_SECS", 60u64, MIN_ALERT_INTERVAL_SECS..=MAX_ALERT_INTERVAL_SECS),
+            merge_recovery_interval_secs: r.number_in(
+                "MERGE_RECOVERY_INTERVAL_SECS",
+                600u64,
+                MIN_MERGE_RECOVERY_INTERVAL_SECS..=MAX_MERGE_RECOVERY_INTERVAL_SECS,
+            ),
+            housekeeping_interval_secs: r.number_in(
+                "HOUSEKEEPING_INTERVAL_SECS",
+                21_600u64,
+                MIN_HOUSEKEEPING_INTERVAL_SECS..=MAX_HOUSEKEEPING_INTERVAL_SECS,
+            ),
             review_debounce_secs: r.number_in("REVIEW_DEBOUNCE_SECS", 300u64, 0..=MAX_REVIEW_DEBOUNCE_SECS),
             trust_proxy: matches!(r.raw("TRUST_PROXY"), Some("1" | "true")),
             trust_proxy_hops: {
@@ -814,6 +852,10 @@ impl Config {
             user_tx_valid_secs,
             indexer_interval_secs,
             indexer_lookback_ledgers,
+            reminder_interval_secs,
+            alert_interval_secs,
+            merge_recovery_interval_secs,
+            housekeeping_interval_secs,
             review_debounce_secs,
             trust_proxy,
             trust_proxy_hops,
@@ -887,6 +929,10 @@ impl Config {
             ("user_tx_valid_secs", json!(user_tx_valid_secs)),
             ("indexer_interval_secs", json!(indexer_interval_secs)),
             ("indexer_lookback_ledgers", json!(indexer_lookback_ledgers)),
+            ("reminder_interval_secs", json!(reminder_interval_secs)),
+            ("alert_interval_secs", json!(alert_interval_secs)),
+            ("merge_recovery_interval_secs", json!(merge_recovery_interval_secs)),
+            ("housekeeping_interval_secs", json!(housekeeping_interval_secs)),
             ("review_debounce_secs", json!(review_debounce_secs)),
             ("trust_proxy", json!(trust_proxy)),
             ("trust_proxy_hops", json!(trust_proxy_hops)),
@@ -1265,6 +1311,10 @@ mod tests {
             ("INDEXER_INTERVAL_SECS", 1, MAX_INDEXER_INTERVAL_SECS),
             ("INDEXER_LOOKBACK_LEDGERS", 0, u64::from(MAX_INDEXER_LOOKBACK_LEDGERS)),
             ("REVIEW_DEBOUNCE_SECS", 0, MAX_REVIEW_DEBOUNCE_SECS),
+            ("REMINDER_INTERVAL_SECS", MIN_REMINDER_INTERVAL_SECS, MAX_REMINDER_INTERVAL_SECS),
+            ("ALERT_INTERVAL_SECS", MIN_ALERT_INTERVAL_SECS, MAX_ALERT_INTERVAL_SECS),
+            ("MERGE_RECOVERY_INTERVAL_SECS", MIN_MERGE_RECOVERY_INTERVAL_SECS, MAX_MERGE_RECOVERY_INTERVAL_SECS),
+            ("HOUSEKEEPING_INTERVAL_SECS", MIN_HOUSEKEEPING_INTERVAL_SECS, MAX_HOUSEKEEPING_INTERVAL_SECS),
             ("USER_TX_VALID_SECS", MIN_USER_TX_VALID_SECS, MAX_USER_TX_VALID_SECS),
         ] {
             for ok in [min, max] {
@@ -1275,6 +1325,19 @@ mod tests {
                 let e = Config::from_map(&with(&[(key, &bad)])).unwrap_err().to_string();
                 assert!(e.contains(key), "{key}={bad}: {e}");
             }
+        }
+    }
+
+    #[test]
+    fn periodic_intervals_default_and_reject_zero() {
+        let c = Config::from_map(&with(&[])).unwrap();
+        assert_eq!(
+            (c.reminder_interval_secs, c.alert_interval_secs, c.merge_recovery_interval_secs, c.housekeeping_interval_secs),
+            (3600, 60, 600, 21_600)
+        );
+        for key in ["REMINDER_INTERVAL_SECS", "ALERT_INTERVAL_SECS", "MERGE_RECOVERY_INTERVAL_SECS", "HOUSEKEEPING_INTERVAL_SECS"] {
+            let e = Config::from_map(&with(&[(key, "0")])).unwrap_err().to_string();
+            assert!(e.contains(key), "{key}=0: {e}");
         }
     }
 

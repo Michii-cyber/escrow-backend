@@ -23,6 +23,7 @@ use escrow_db::{
     jobs, sessions, webhooks,
 };
 use std::{
+    future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -37,10 +38,56 @@ const LEASE_HEARTBEAT: Duration = Duration::from_secs(LEASE_SECS as u64 / 3);
 const LISTEN_RETRY: Duration = Duration::from_secs(5);
 /// How often this process's RPC call counts are added to the shared totals.
 const RPC_METRICS_EVERY: Duration = Duration::from_secs(15);
-/// How often open linked PRs are re-checked on GitHub for a merge whose webhook was missed.
-const MERGE_RECOVERY_EVERY: Duration = Duration::from_secs(10 * 60);
 /// PRs asked about per pass, so recovery never eats much of an installation's GitHub budget.
 const MERGE_RECOVERY_BATCH: i64 = 25;
+
+/// How often each periodic loop in [`run_periodic`] ticks (#342). `Default` is the built-in schedule; the server
+/// builds it from `Config` (`*_INTERVAL_SECS`), and tests can pass short ones. Every value must be non-zero:
+/// `tokio::time::interval` panics on a zero period, and `Config` rejects zero before it gets here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeriodicIntervals {
+    pub reminders: Duration,
+    pub alerts: Duration,
+    /// Re-checks open linked PRs on GitHub for a merge whose webhook was missed.
+    pub merge_recovery: Duration,
+    pub housekeeping: Duration,
+}
+
+impl Default for PeriodicIntervals {
+    fn default() -> Self {
+        Self {
+            reminders: Duration::from_secs(3600),
+            alerts: Duration::from_secs(60),
+            merge_recovery: Duration::from_secs(10 * 60),
+            housekeeping: Duration::from_secs(6 * 3600),
+        }
+    }
+}
+
+/// Longest `handle_job` may run for a job of `kind` (#344). Every limit sits below `LEASE_SECS`, so a hung
+/// handler is cut off and recorded as a failure before its lease expires and a second worker claims the job.
+pub fn job_timeout(kind: &str) -> Duration {
+    Duration::from_secs(match kind {
+        // dispatch may call GitHub, the chain and the payout path several times
+        kinds::WEBHOOK => 150,
+        // AI review calls the model; the request timeout is already kept below the lease
+        kinds::REVIEW => 170,
+        // a single GitHub comment or card edit
+        _ => 60,
+    })
+}
+
+/// Runs `fut` for at most `limit`. Running out of time is a transient failure with a clear message, so the job is
+/// retried with backoff instead of holding its lease until it expires and then running twice.
+pub async fn run_with_timeout<F>(kind: &str, limit: Duration, fut: F) -> Result<String, EngineError>
+where
+    F: Future<Output = Result<String, EngineError>>,
+{
+    match tokio::time::timeout(limit, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(EngineError::Timeout(format!("job kind `{kind}` timed out after {limit:?}"))),
+    }
+}
 
 pub struct WorkerDeps {
     pub db: Db,
@@ -283,12 +330,13 @@ async fn run_one(w: &WorkerDeps, job: &Job, worker: usize, lease_secs: i64, hear
     .await
 }
 
-/// Hourly reminders, per-minute alerts, missed-merge recovery every ten minutes, daily housekeeping, hourly solvency checks.
-pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken) {
-    let mut reminders = tokio::time::interval(Duration::from_secs(3600));
-    let mut alerts = tokio::time::interval(Duration::from_secs(60));
-    let mut merges = tokio::time::interval(MERGE_RECOVERY_EVERY);
-    let mut housekeeping = tokio::time::interval(Duration::from_secs(6 * 3600));
+/// Refund reminders, alert checks, missed-merge recovery and housekeeping on the given `intervals`, plus hourly
+/// solvency checks, RPC metric flushes and the pending-wallet sweep on fixed schedules.
+pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken, intervals: PeriodicIntervals) {
+    let mut reminders = tokio::time::interval(intervals.reminders);
+    let mut alerts = tokio::time::interval(intervals.alerts);
+    let mut merges = tokio::time::interval(intervals.merge_recovery);
+    let mut housekeeping = tokio::time::interval(intervals.housekeeping);
     let mut solvency = tokio::time::interval(Duration::from_secs(3600));
     let mut rpc_metrics = tokio::time::interval(RPC_METRICS_EVERY);
     let mut pending_wallets = tokio::time::interval(Duration::from_secs(5 * 60));
@@ -430,5 +478,39 @@ mod tests {
         }
         let samples: HashSet<i64> = (0..200).map(|_| retry_backoff_secs(20)).collect();
         assert!(samples.len() > 1, "expected jittered retries to vary");
+    }
+
+    #[test]
+    fn default_intervals_match_the_historical_schedule() {
+        let d = PeriodicIntervals::default();
+        assert_eq!(
+            (d.reminders.as_secs(), d.alerts.as_secs(), d.merge_recovery.as_secs(), d.housekeeping.as_secs()),
+            (3600, 60, 600, 21_600)
+        );
+    }
+
+    #[test]
+    fn every_job_timeout_is_below_the_lease() {
+        for kind in [kinds::WEBHOOK, kinds::CARD_REFRESH, kinds::PAYOUT_ANNOUNCE, kinds::DISPUTE_COMMENT, kinds::REVIEW, "unknown"] {
+            assert!(job_timeout(kind).as_secs() < LEASE_SECS as u64, "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handler_that_never_returns_times_out_as_a_transient_failure() {
+        let hung = std::future::pending::<Result<String, EngineError>>();
+        let err = run_with_timeout("webhook", Duration::from_millis(50), hung).await.unwrap_err();
+        assert!(matches!(err, EngineError::Timeout(_)));
+        assert!(err.is_transient(), "a timeout must be retried, not parked as dead");
+        assert_eq!(err.to_string(), "job kind `webhook` timed out after 50ms");
+    }
+
+    #[tokio::test]
+    async fn a_handler_that_finishes_in_time_keeps_its_result() {
+        let ok = async { Ok::<_, EngineError>("done".to_string()) };
+        assert_eq!(run_with_timeout("card_refresh", Duration::from_secs(5), ok).await.unwrap(), "done");
+        let failed = async { Err::<String, _>(EngineError::Other("boom".into())) };
+        let err = run_with_timeout("card_refresh", Duration::from_secs(5), failed).await.unwrap_err();
+        assert!(matches!(err, EngineError::Other(_)));
     }
 }

@@ -238,6 +238,23 @@ API         ── CORS allows ──▶ WEB_PUBLIC_URL only
 Bot comments link to ─────▶ WEB_PUBLIC_URL/fund/<id>, /me, /b/<id>
 ```
 
+## Published image
+
+Pushing a tag that starts with `v` runs `.github/workflows/release.yml`, which builds the `Dockerfile` and publishes it to GitHub Container Registry:
+
+| | |
+|---|---|
+| Image | `ghcr.io/soroban-escrow/escrow-backend` |
+| Tags | `X.Y.Z`, `X.Y`, `X` and `latest` for a release tag `vX.Y.Z`. A pre-release tag such as `v1.2.3-rc.1` publishes only `1.2.3-rc.1`. |
+| SBOM and provenance | Attached to the image as OCI attestations (`docker buildx imagetools inspect ghcr.io/soroban-escrow/escrow-backend:X.Y.Z --format '{{ json .SBOM }}'`). |
+| Signature | Keyless [cosign](https://github.com/sigstore/cosign) signature by the release workflow. Verify with `cosign verify ghcr.io/soroban-escrow/escrow-backend:X.Y.Z --certificate-identity-regexp 'https://github.com/Soroban-escrow/escrow-backend/.github/workflows/release.yml@.*' --certificate-oidc-issuer https://token.actions.githubusercontent.com`. |
+
+Deploy by tag instead of building on the host, and roll back by pointing at the previous tag:
+
+```bash
+docker pull ghcr.io/soroban-escrow/escrow-backend:1.2.3
+```
+
 ## Updating
 
 ```bash
