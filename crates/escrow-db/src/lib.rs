@@ -9,6 +9,7 @@ pub mod audit;
 pub mod bounties;
 pub mod disputes;
 pub mod github;
+pub mod housekeeping_metrics;
 pub mod intents;
 pub mod job_metrics;
 pub mod jobs;

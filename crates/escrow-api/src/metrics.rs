@@ -2,7 +2,7 @@
 
 use escrow_chain::rpc::{LATENCY_BUCKETS_MS, SERIES_ERROR, SERIES_SUCCESS, SERIES_SUM_MICROS, bucket_series};
 use escrow_db::{
-    Db,
+    Db, housekeeping_metrics,
     job_metrics::{self, Outcome},
     rpc_metrics,
 };
@@ -101,6 +101,11 @@ impl Metrics {
             db_ok = false;
             Vec::new()
         });
+        let housekeeping = housekeeping_metrics::all(&db.pool).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, query = "housekeeping_metrics", "metrics database query failed");
+            db_ok = false;
+            Vec::new()
+        });
         let lag = match sqlx::query_scalar("SELECT ledger FROM indexer_cursors WHERE id = 'bounty_escrow'").fetch_optional(&db.pool).await {
             Ok(lag) => lag,
             Err(e) => {
@@ -159,7 +164,26 @@ impl Metrics {
         gauge("skillescrow_metrics_db_up", "Whether the metrics database queries succeeded", vec![(String::new(), i64::from(db_ok))]);
         render_rpc(&mut out, &rpc);
         render_jobs(&mut out, &job_runs);
+        render_housekeeping(&mut out, &housekeeping);
         out
+    }
+}
+
+/// Rows purged, runs and failures per housekeeping step (#341). A step appears after its first run.
+fn render_housekeeping(out: &mut String, rows: &[housekeeping_metrics::Row]) {
+    let mut steps: BTreeMap<&str, HashMap<&str, i64>> = BTreeMap::new();
+    for (step, series, value) in rows {
+        steps.entry(step).or_default().insert(series, *value);
+    }
+    for (name, help, series) in [
+        ("skillescrow_housekeeping_rows_purged_total", "Rows removed by housekeeping, by step", housekeeping_metrics::SERIES_ROWS_PURGED),
+        ("skillescrow_housekeeping_runs_total", "Completed housekeeping runs, by step", housekeeping_metrics::SERIES_RUNS),
+        ("skillescrow_housekeeping_failures_total", "Housekeeping runs whose query failed, by step", housekeeping_metrics::SERIES_FAILURES),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter");
+        for (step, m) in &steps {
+            let _ = writeln!(out, "{name}{{step=\"{step}\"}} {}", m.get(series).copied().unwrap_or(0));
+        }
     }
 }
 
@@ -250,6 +274,24 @@ mod tests {
             "skillescrow_rpc_call_duration_seconds_bucket{method=\"getEvents\",le=\"30\"} 2",
             "skillescrow_rpc_call_duration_seconds_bucket{method=\"getEvents\",le=\"+Inf\"} 3",
             "skillescrow_rpc_call_duration_seconds_sum{method=\"getEvents\"} 1.5",
+        ] {
+            assert!(out.contains(line), "missing {line} in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn housekeeping_renders_a_counter_per_step_and_series() {
+        let row = |step: &str, series: &str, v: i64| (step.to_string(), series.to_string(), v);
+        let mut out = String::new();
+        render_housekeeping(
+            &mut out,
+            &[row("sessions", "rows_purged", 12), row("sessions", "runs", 3), row("jobs", "failures", 1), row("jobs", "runs", 2)],
+        );
+        for line in [
+            "skillescrow_housekeeping_rows_purged_total{step=\"sessions\"} 12",
+            "skillescrow_housekeeping_runs_total{step=\"sessions\"} 3",
+            "skillescrow_housekeeping_failures_total{step=\"jobs\"} 1",
+            "skillescrow_housekeeping_rows_purged_total{step=\"jobs\"} 0",
         ] {
             assert!(out.contains(line), "missing {line} in:\n{out}");
         }
