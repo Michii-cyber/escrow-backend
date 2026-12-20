@@ -337,6 +337,8 @@ impl TxBuilder for SorobanChain {
         }
         let args = vec![scval::address(maintainer)?, scval::u64v(bounty_id), scval::u64v(new_deadline)];
         self.prepare(maintainer, "extend_deadline", args).await
+    }
+
     async fn build_top_up(&self, maintainer: &str, bounty_id: u64, extra: i128) -> Result<BuiltTx, ChainError> {
         let args = vec![scval::address(maintainer)?, scval::u64v(bounty_id), scval::i128v(extra)];
         self.prepare(maintainer, "top_up", args).await

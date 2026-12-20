@@ -63,9 +63,8 @@ pub async fn apply_event(conn: &mut PgConnection, ev: &ChainEvent, meta: &EventM
         return record_fee_withdrawal(conn, token, treasury, *amount, meta).await;
     }
     let bounty_id = ev.bounty_id().unwrap_or_default();
-    let id = i64::try_from(bounty_id).map_err(|_| {
-        EngineError::Chain(ChainError::Decode(format!("event {}: bounty id {bounty_id} is out of range", meta.event_id)))
-    })?;
+    let id = i64::try_from(bounty_id)
+        .map_err(|_| EngineError::Chain(ChainError::Decode(format!("event {}: bounty id {bounty_id} is out of range", meta.event_id))))?;
     if let ChainEvent::Funded { repo_id, issue, token, amount, fee_bps, deadline, relayer_allowed, maintainer, .. } = ev {
         let repo_id = i64::try_from(*repo_id).map_err(|_| {
             EngineError::Chain(ChainError::Decode(format!("event {}: repo id {} is out of range", meta.event_id, *repo_id)))

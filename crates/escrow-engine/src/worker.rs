@@ -18,8 +18,7 @@ use crate::{
 use chrono::{Duration as ChronoDuration, Utc};
 use escrow_chain::{ChainReader, ReleaseSigner};
 use escrow_db::{
-    Db, Job,
-    housekeeping_metrics,
+    Db, Job, housekeeping_metrics,
     job_metrics::{self, Outcome},
     jobs, sessions, webhooks,
 };

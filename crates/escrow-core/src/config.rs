@@ -761,11 +761,7 @@ impl Config {
             user_tx_valid_secs,
             indexer_interval_secs: r.number_in("INDEXER_INTERVAL_SECS", 5u64, 1..=MAX_INDEXER_INTERVAL_SECS),
             indexer_lookback_ledgers: r.number_in("INDEXER_LOOKBACK_LEDGERS", 1000u32, 0..=MAX_INDEXER_LOOKBACK_LEDGERS),
-            reminder_interval_secs: r.number_in(
-                "REMINDER_INTERVAL_SECS",
-                3600u64,
-                MIN_REMINDER_INTERVAL_SECS..=MAX_REMINDER_INTERVAL_SECS,
-            ),
+            reminder_interval_secs: r.number_in("REMINDER_INTERVAL_SECS", 3600u64, MIN_REMINDER_INTERVAL_SECS..=MAX_REMINDER_INTERVAL_SECS),
             alert_interval_secs: r.number_in("ALERT_INTERVAL_SECS", 60u64, MIN_ALERT_INTERVAL_SECS..=MAX_ALERT_INTERVAL_SECS),
             merge_recovery_interval_secs: r.number_in(
                 "MERGE_RECOVERY_INTERVAL_SECS",
