@@ -291,6 +291,8 @@ mod tests {
             ("net", i128v(48_500_000)),
             ("fee", i128v(1_500_000)),
             ("caller", address(&b.address()).unwrap()),
+            ("deferred", boolv(false)),
+            ("pr_number", u64v(7)),
         ]);
         assert_eq!(
             decode_event(&topics("released", Some(4)), &rel).unwrap(),
