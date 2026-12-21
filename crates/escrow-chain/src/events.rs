@@ -51,6 +51,7 @@ pub enum ChainEvent {
         winner_net: i128,
         fee: i128,
         maintainer_amount: i128,
+        winner_deferred: bool,
     },
     /// The treasury took accrued fees out of the contract. Not tied to any bounty.
     FeesWithdrawn {
@@ -202,6 +203,7 @@ pub fn decode_event(topics: &[ScVal], value: &ScVal) -> Result<Option<ChainEvent
             winner_net: f.i128("winner_net").map_err(wrap)?,
             fee: f.i128("fee").map_err(wrap)?,
             maintainer_amount: f.i128("maintainer_amount").map_err(wrap)?,
+            winner_deferred: f.bool("winner_deferred").map_err(wrap)?,
         },
     }))
 }
@@ -303,7 +305,7 @@ mod tests {
         let disp = map_of(vec![("caller", address(&b.address()).unwrap())]);
         assert_eq!(decode_event(&topics("disputed", Some(6)), &disp).unwrap(), Some(ChainEvent::Disputed { id: 6, caller: b.address() }));
 
-        let split = map_of(vec![("winner", ScVal::Void), ("winner_net", i128v(0)), ("fee", i128v(0)), ("maintainer_amount", i128v(100))]);
+        let split = map_of(vec![("winner", ScVal::Void), ("winner_net", i128v(0)), ("fee", i128v(0)), ("maintainer_amount", i128v(100)), ("winner_deferred", boolv(false))]);
         assert_eq!(
             decode_event(&topics("resolved", Some(6)), &split).unwrap(),
             Some(ChainEvent::Resolved { id: 6, winner: None, winner_net: 0, fee: 0, maintainer_amount: 100 })
@@ -313,6 +315,7 @@ mod tests {
             ("winner_net", i128v(90)),
             ("fee", i128v(3)),
             ("maintainer_amount", i128v(7)),
+            ("winner_deferred", boolv(false)),
         ]);
         assert!(
             matches!(decode_event(&topics("resolved", Some(6)), &split2).unwrap(), Some(ChainEvent::Resolved { winner: Some(w), .. }) if w == a.address())
