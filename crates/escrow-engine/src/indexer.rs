@@ -206,6 +206,7 @@ pub async fn apply_event(conn: &mut PgConnection, ev: &ChainEvent, meta: &EventM
                 audit::log(&mut *conn, "indexer", "payout.confirmed", &format!("payout:{payout_id}"),
                     &json!({ "from": prev_status, "to": "CONFIRMED", "txHash": meta.tx_hash, "claimed": true })).await?;
             }
+            bounties::mark_event_applied(&mut *conn, id, meta.event_id).await?;
         }
         ChainEvent::Refunded { .. } => {
             if status != escrow_core::BountyStatus::Open {
