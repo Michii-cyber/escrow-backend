@@ -125,7 +125,10 @@ pub async fn advance(d: &PayoutDeps, bounty_id: i64) -> Result<Advance, PayoutEr
     if chain.status != BountyStatus::Open {
         return Ok(Advance::NotOpen);
     }
-    let wallet = users::by_github_id(&d.db.pool, p.winner_github_id).await?.and_then(|u| u.wallet);
+    let wallet = match p.winner_github_id {
+        Some(github_id) => users::by_github_id(&d.db.pool, github_id).await?.and_then(|u| u.wallet),
+        None => None,
+    };
     let Some(wallet) = wallet else {
         say(d, bounty_id, p.pr_number, &format!("Link your wallet at {}/me to receive your payout.", d.web_url)).await;
         return Ok(Advance::PendingWallet);
