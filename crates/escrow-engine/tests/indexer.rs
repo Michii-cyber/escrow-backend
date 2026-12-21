@@ -597,6 +597,10 @@ async fn claimed_confirms_deferred_payout_and_stops_wallet_reminders(pool: PgPoo
     let confirmed = payouts::get(&pool, &p.id).await.unwrap().unwrap();
     assert_eq!((confirmed.status.as_str(), confirmed.tx_hash.as_deref()), ("CONFIRMED", Some(claim_hash.as_str())));
     assert!(escrow_db::payout_reminders::waiting(&pool).await.unwrap().is_empty());
+    webhooks::delete_cursor(&pool, CURSOR_ID).await.unwrap();
+    w.events.push_page(vec![claimed(4, &winner, 48_500_000, 120, 1)], &event_id(120, 1), 120);
+    let replay = poll_once(&w.indexer()).await.unwrap();
+    assert_eq!((replay.applied, replay.anomalies), (0, 0), "the claimed event is stale on replay");
 }
 
 // #317: a fee withdrawal is audited with where it happened, totalled per token, and not counted twice on replay.
