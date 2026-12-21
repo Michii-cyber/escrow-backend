@@ -274,7 +274,7 @@ async fn the_first_merged_pr_wins_and_a_second_is_told_so(pool: PgPool) {
     assert_eq!(on_merge(&e.d, 4, 7, 900).await.unwrap(), MergeOutcome::Created);
     assert_eq!(on_merge(&e.d, 4, 8, 901).await.unwrap(), MergeOutcome::Duplicate);
     assert!(e.notes.all()[0].contains("already claimed"));
-    assert_eq!(payouts::for_bounty(&pool, 4).await.unwrap().unwrap().winner_github_id, 900);
+    assert_eq!(payouts::for_bounty(&pool, 4).await.unwrap().unwrap().winner_github_id, Some(900));
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

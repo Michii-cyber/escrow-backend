@@ -1,6 +1,6 @@
 //! Decoding of the contract's events (see `contracts/bounty_escrow/src/events.rs`).
 //!
-//! The five lifecycle events change what we show and `fees_withdrawn` goes to the audit log; `config`,
+//! Lifecycle and settlement events change what we show and `fees_withdrawn` goes to the audit log; `config`,
 //! `paused`, `unpaused` and `upgraded` are recognised and ignored. A *tracked* event that is malformed is an
 //! error, never a silent skip: the indexer would rather stop and alert than index something wrong.
 
@@ -9,7 +9,7 @@ use crate::{
     scval::{Fields, read_address, read_symbol, read_u64},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use stellar_xdr::{Limits, ReadXdr, ScVal};
+use stellar_xdr::{Limits, ReadXdr, ScVal, ScVec};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainEvent {
@@ -30,7 +30,13 @@ pub enum ChainEvent {
         net: i128,
         fee: i128,
         caller: String,
+        deferred: bool,
+        pr_number: u64,
     },
+    ReleasedSplit { id: u64, payouts: Vec<SplitPayout>, deferred: Vec<String> },
+    DeadlineExtended { id: u64, old_deadline: u64, new_deadline: u64 },
+    DisputeExpired { id: u64, new_deadline: u64 },
+    Claimed { id: u64, winner: String, net: i128 },
     Refunded {
         id: u64,
         amount: i128,
@@ -45,6 +51,7 @@ pub enum ChainEvent {
         winner_net: i128,
         fee: i128,
         maintainer_amount: i128,
+        winner_deferred: bool,
     },
     /// The treasury took accrued fees out of the contract. Not tied to any bounty.
     FeesWithdrawn {
@@ -54,6 +61,9 @@ pub enum ChainEvent {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitPayout { pub winner: String, pub amount: i128 }
+
 impl ChainEvent {
     /// The bounty the event belongs to; `None` for treasury events.
     pub fn bounty_id(&self) -> Option<u64> {
@@ -62,7 +72,11 @@ impl ChainEvent {
             | Self::Released { id, .. }
             | Self::Refunded { id, .. }
             | Self::Disputed { id, .. }
-            | Self::Resolved { id, .. } => Some(*id),
+            | Self::Resolved { id, .. }
+            | Self::ReleasedSplit { id, .. }
+            | Self::DeadlineExtended { id, .. }
+            | Self::DisputeExpired { id, .. }
+            | Self::Claimed { id, .. } => Some(*id),
             Self::FeesWithdrawn { .. } => None,
         }
     }
@@ -71,6 +85,10 @@ impl ChainEvent {
         match self {
             Self::Funded { .. } => "funded",
             Self::Released { .. } => "released",
+            Self::ReleasedSplit { .. } => "released_split",
+            Self::DeadlineExtended { .. } => "deadline_extended",
+            Self::DisputeExpired { .. } => "dispute_expired",
+            Self::Claimed { .. } => "claimed",
             Self::Refunded { .. } => "refunded",
             Self::Disputed { .. } => "disputed",
             Self::Resolved { .. } => "resolved",
@@ -104,6 +122,18 @@ pub fn decode_scval(b64: &str) -> Result<ScVal, ChainError> {
     Ok(ScVal::from_xdr(bytes, Limits { depth: 64, len: 1 << 20 })?)
 }
 
+
+fn decode_split_payouts(value: &ScVal) -> Result<Vec<SplitPayout>, ChainError> {
+    let ScVal::Vec(Some(ScVec(items))) = value else { return Err(ChainError::Decode(format!("expected payout vector, found {}", value.name()))); };
+    if items.is_empty() { return Err(ChainError::Decode("released_split contains no payouts".into())); }
+    items.iter().map(|item| { let f = Fields::of(item)?; Ok(SplitPayout { winner: f.address("winner")?, amount: f.i128("amount")? }) }).collect()
+}
+
+fn decode_address_vec(value: &ScVal) -> Result<Vec<String>, ChainError> {
+    let ScVal::Vec(Some(ScVec(items))) = value else { return Err(ChainError::Decode(format!("expected address vector, found {}", value.name()))); };
+    items.iter().map(read_address).collect()
+}
+
 /// `Ok(None)` for events we do not track; `Err` for a tracked event whose shape is wrong.
 pub fn decode_event(topics: &[ScVal], value: &ScVal) -> Result<Option<ChainEvent>, ChainError> {
     let (Some(ScVal::Symbol(ns)), Some(name)) = (topics.first(), topics.get(1)) else {
@@ -130,7 +160,7 @@ pub fn decode_event(topics: &[ScVal], value: &ScVal) -> Result<Option<ChainEvent
             amount: f.i128("amount").map_err(wrap)?,
         }));
     }
-    if !["funded", "released", "refunded", "disputed", "resolved"].contains(&name.as_str()) {
+    if !["funded", "released", "released_split", "refunded", "disputed", "resolved", "deadline_extended", "dispute_expired", "claimed"].contains(&name.as_str()) {
         return Ok(None);
     }
     let id = topics
@@ -154,12 +184,17 @@ pub fn decode_event(topics: &[ScVal], value: &ScVal) -> Result<Option<ChainEvent
             relayer_allowed: f.bool("relayer_allowed").map_err(wrap)?,
         },
         "released" => ChainEvent::Released {
-            id,
-            winner: f.address("winner").map_err(wrap)?,
-            net: f.i128("net").map_err(wrap)?,
-            fee: f.i128("fee").map_err(wrap)?,
-            caller: f.address("caller").map_err(wrap)?,
+            id, winner: f.address("winner").map_err(wrap)?, net: f.i128("net").map_err(wrap)?,
+            fee: f.i128("fee").map_err(wrap)?, caller: f.address("caller").map_err(wrap)?,
+            deferred: f.bool("deferred").map_err(wrap)?, pr_number: f.u64("pr_number").map_err(wrap)?,
         },
+        "released_split" => ChainEvent::ReleasedSplit {
+            id, payouts: decode_split_payouts(f.get("payouts").map_err(wrap)?).map_err(wrap)?,
+            deferred: decode_address_vec(f.get("deferred").map_err(wrap)?).map_err(wrap)?,
+        },
+        "deadline_extended" => ChainEvent::DeadlineExtended { id, old_deadline: f.u64("old_deadline").map_err(wrap)?, new_deadline: f.u64("new_deadline").map_err(wrap)? },
+        "dispute_expired" => ChainEvent::DisputeExpired { id, new_deadline: f.u64("new_deadline").map_err(wrap)? },
+        "claimed" => ChainEvent::Claimed { id, winner: f.address("winner").map_err(wrap)?, net: f.i128("net").map_err(wrap)? },
         "refunded" => ChainEvent::Refunded { id, amount: f.i128("amount").map_err(wrap)? },
         "disputed" => ChainEvent::Disputed { id, caller: f.address("caller").map_err(wrap)? },
         _ => ChainEvent::Resolved {
@@ -168,6 +203,7 @@ pub fn decode_event(topics: &[ScVal], value: &ScVal) -> Result<Option<ChainEvent
             winner_net: f.i128("winner_net").map_err(wrap)?,
             fee: f.i128("fee").map_err(wrap)?,
             maintainer_amount: f.i128("maintainer_amount").map_err(wrap)?,
+            winner_deferred: f.bool("winner_deferred").map_err(wrap)?,
         },
     }))
 }
@@ -257,30 +293,56 @@ mod tests {
             ("net", i128v(48_500_000)),
             ("fee", i128v(1_500_000)),
             ("caller", address(&b.address()).unwrap()),
+            ("deferred", boolv(false)),
+            ("pr_number", u64v(7)),
         ]);
         assert_eq!(
             decode_event(&topics("released", Some(4)), &rel).unwrap(),
-            Some(ChainEvent::Released { id: 4, winner: a.address(), net: 48_500_000, fee: 1_500_000, caller: b.address() })
+            Some(ChainEvent::Released { id: 4, winner: a.address(), net: 48_500_000, fee: 1_500_000, caller: b.address(), deferred: false, pr_number: 7 })
         );
         let refd = map_of(vec![("amount", i128v(7))]);
         assert_eq!(decode_event(&topics("refunded", Some(5)), &refd).unwrap(), Some(ChainEvent::Refunded { id: 5, amount: 7 }));
         let disp = map_of(vec![("caller", address(&b.address()).unwrap())]);
         assert_eq!(decode_event(&topics("disputed", Some(6)), &disp).unwrap(), Some(ChainEvent::Disputed { id: 6, caller: b.address() }));
 
-        let split = map_of(vec![("winner", ScVal::Void), ("winner_net", i128v(0)), ("fee", i128v(0)), ("maintainer_amount", i128v(100))]);
+        let split = map_of(vec![("winner", ScVal::Void), ("winner_net", i128v(0)), ("fee", i128v(0)), ("maintainer_amount", i128v(100)), ("winner_deferred", boolv(false))]);
         assert_eq!(
             decode_event(&topics("resolved", Some(6)), &split).unwrap(),
-            Some(ChainEvent::Resolved { id: 6, winner: None, winner_net: 0, fee: 0, maintainer_amount: 100 })
+            Some(ChainEvent::Resolved { id: 6, winner: None, winner_net: 0, fee: 0, maintainer_amount: 100, winner_deferred: false })
         );
         let split2 = map_of(vec![
             ("winner", address(&a.address()).unwrap()),
             ("winner_net", i128v(90)),
             ("fee", i128v(3)),
             ("maintainer_amount", i128v(7)),
+            ("winner_deferred", boolv(false)),
         ]);
         assert!(
             matches!(decode_event(&topics("resolved", Some(6)), &split2).unwrap(), Some(ChainEvent::Resolved { winner: Some(w), .. }) if w == a.address())
         );
+    }
+
+    #[test]
+    fn decodes_deadline_dispute_split_and_claim_events() {
+        let (_, winner) = identity(3);
+        let (_, caller) = identity(4);
+        let payout = map_of(vec![("winner", address(&winner.address()).unwrap()), ("amount", i128v(42))]);
+        let split = map_of(vec![
+            ("payouts", ScVal::Vec(Some(ScVec(vec![payout].try_into().unwrap())))),
+            ("fee", i128v(3)), ("caller", address(&caller.address()).unwrap()),
+            ("deferred", ScVal::Vec(Some(ScVec(vec![address(&winner.address()).unwrap()].try_into().unwrap())))),
+        ]);
+        assert_eq!(decode_event(&topics("released_split", Some(8)), &split).unwrap(),
+            Some(ChainEvent::ReleasedSplit { id: 8, payouts: vec![SplitPayout { winner: winner.address(), amount: 42 }], deferred: vec![winner.address()] }));
+        let deadline = map_of(vec![("old_deadline", u64v(10)), ("new_deadline", u64v(20))]);
+        assert_eq!(decode_event(&topics("deadline_extended", Some(8)), &deadline).unwrap(),
+            Some(ChainEvent::DeadlineExtended { id: 8, old_deadline: 10, new_deadline: 20 }));
+        let expired = map_of(vec![("new_deadline", u64v(30))]);
+        assert_eq!(decode_event(&topics("dispute_expired", Some(8)), &expired).unwrap(),
+            Some(ChainEvent::DisputeExpired { id: 8, new_deadline: 30 }));
+        let claimed = map_of(vec![("winner", address(&winner.address()).unwrap()), ("net", i128v(42))]);
+        assert_eq!(decode_event(&topics("claimed", Some(8)), &claimed).unwrap(),
+            Some(ChainEvent::Claimed { id: 8, winner: winner.address(), net: 42 }));
     }
 
     #[test]
@@ -359,7 +421,7 @@ mod tests {
         }
         assert!(decode_scval("not!valid!base64").is_err());
 
-        for name in ["funded", "released", "refunded", "disputed", "resolved"] {
+        for name in ["funded", "released", "released_split", "refunded", "disputed", "resolved", "deadline_extended", "dispute_expired", "claimed"] {
             let _ = decode_event(&topics(name, Some(1)), &ScVal::Void);
             let _ = decode_event(&topics(name, Some(1)), &ScVal::Map(None));
         }

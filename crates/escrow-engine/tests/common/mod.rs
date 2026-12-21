@@ -104,10 +104,34 @@ pub fn released(id: u64, winner: &str, caller: &str, ledger: u32, n: u32) -> Raw
     raw(
         "released",
         id,
-        map(vec![("winner", a(winner)), ("net", i128v(48_500_000)), ("fee", i128v(1_500_000)), ("caller", a(caller))]),
+        map(vec![("winner", a(winner)), ("net", i128v(48_500_000)), ("fee", i128v(1_500_000)), ("caller", a(caller)), ("deferred", ScVal::Bool(false)), ("pr_number", ScVal::U64(7))]),
         ledger,
         n,
     )
+}
+pub fn deadline_extended(id: u64, old_deadline: u64, new_deadline: u64, ledger: u32, n: u32) -> RawEvent {
+    raw("deadline_extended", id, map(vec![("old_deadline", ScVal::U64(old_deadline)), ("new_deadline", ScVal::U64(new_deadline))]), ledger, n)
+}
+pub fn dispute_expired(id: u64, new_deadline: u64, ledger: u32, n: u32) -> RawEvent {
+    raw("dispute_expired", id, map(vec![("new_deadline", ScVal::U64(new_deadline))]), ledger, n)
+}
+pub fn released_split(id: u64, winners: &[(&str, i128)], deferred: &[&str], ledger: u32, n: u32) -> RawEvent {
+    let payouts = winners.iter().map(|(winner, amount)| map(vec![("winner", a(winner)), ("amount", i128v(*amount))])).collect::<Vec<_>>();
+    let deferred_addresses = deferred.iter().map(|winner| a(winner)).collect::<Vec<_>>();
+    raw("released_split", id, map(vec![
+        ("payouts", ScVal::Vec(Some(ScVec(payouts.try_into().unwrap())))),
+        ("fee", i128v(1_500_000)), ("caller", a(&addr(9))),
+        ("deferred", ScVal::Vec(Some(ScVec(deferred_addresses.try_into().unwrap())))),
+    ]), ledger, n)
+}
+pub fn claimed(id: u64, winner: &str, net: i128, ledger: u32, n: u32) -> RawEvent {
+    raw("claimed", id, map(vec![("winner", a(winner)), ("net", i128v(net))]), ledger, n)
+}
+pub fn released_deferred(id: u64, winner: &str, caller: &str, ledger: u32, n: u32) -> RawEvent {
+    raw("released", id, map(vec![
+        ("winner", a(winner)), ("net", i128v(48_500_000)), ("fee", i128v(1_500_000)),
+        ("caller", a(caller)), ("deferred", ScVal::Bool(true)), ("pr_number", ScVal::U64(7)),
+    ]), ledger, n)
 }
 pub fn refunded(id: u64, ledger: u32, n: u32) -> RawEvent {
     raw("refunded", id, map(vec![("amount", i128v(50_000_000))]), ledger, n)
@@ -119,7 +143,7 @@ pub fn resolved(id: u64, winner: Option<&str>, ledger: u32, n: u32) -> RawEvent 
     raw(
         "resolved",
         id,
-        map(vec![("winner", winner.map_or(ScVal::Void, a)), ("winner_net", i128v(1)), ("fee", i128v(0)), ("maintainer_amount", i128v(1))]),
+        map(vec![("winner", winner.map_or(ScVal::Void, a)), ("winner_net", i128v(1)), ("fee", i128v(0)), ("maintainer_amount", i128v(1)), ("winner_deferred", ScVal::Bool(false))]),
         ledger,
         n,
     )

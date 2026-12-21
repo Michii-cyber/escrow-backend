@@ -156,26 +156,57 @@ pub async fn apply_event(conn: &mut PgConnection, ev: &ChainEvent, meta: &EventM
     }
     let status = b.status();
     match ev {
-        ChainEvent::Released { winner, .. } => {
-            if status != escrow_core::BountyStatus::Open {
-                return Ok(Outcome::Anomaly);
-            }
+        ChainEvent::Released { winner, deferred, .. } => {
+            if status != escrow_core::BountyStatus::Open { return Ok(Outcome::Anomaly); }
             let winner_user = users::by_wallet(&mut *conn, winner).await?.map(|u| u.github_id);
             bounties::apply_released(&mut *conn, id, meta.event_id, meta.tx_hash, winner, winner_user).await?;
-            // #105: audit the payout transition inside the same transaction as the UPDATE.
-            // confirm_from_chain_returning captures the pre-UPDATE status via a CTE so the
-            // "from" field is correct and the audit row commits atomically with the write.
-            let confirmed = payouts::confirm_from_chain_returning(&mut *conn, id, meta.tx_hash, winner).await?;
-            for (payout_id, prev_status) in confirmed {
-                audit::log(
-                    &mut *conn,
-                    "indexer",
-                    "payout.confirmed",
-                    &format!("payout:{payout_id}"),
-                    &json!({ "from": prev_status, "to": "CONFIRMED", "txHash": meta.tx_hash, "error": serde_json::Value::Null }),
-                )
-                .await?;
+            let changed = if *deferred {
+                payouts::defer_from_chain_returning(&mut *conn, id, meta.tx_hash, winner).await?
+            } else {
+                payouts::confirm_from_chain_returning(&mut *conn, id, meta.tx_hash, winner).await?
+            };
+            for (payout_id, prev_status) in changed {
+                let to = if *deferred { "AWAITING_MAINTAINER" } else { "CONFIRMED" };
+                audit::log(&mut *conn, "indexer", "payout.confirmed", &format!("payout:{payout_id}"),
+                    &json!({ "from": prev_status, "to": to, "txHash": meta.tx_hash, "deferred": deferred })).await?;
             }
+        }
+        ChainEvent::ReleasedSplit { payouts: split, deferred, .. } => {
+            if status != escrow_core::BountyStatus::Open { return Ok(Outcome::Anomaly); }
+            for recipient in split {
+                let github_id = users::by_wallet(&mut *conn, &recipient.winner).await?.map(|u| u.github_id);
+                let is_deferred = deferred.iter().any(|address| address == &recipient.winner);
+                payouts::create_split_confirmed(&mut *conn, id, 0, github_id, &recipient.winner,
+                    recipient.amount, meta.tx_hash, is_deferred).await?;
+            }
+            bounties::apply_released_split(&mut *conn, id, meta.event_id, meta.tx_hash).await?;
+        }
+        ChainEvent::DeadlineExtended { new_deadline, .. } => {
+            if status != escrow_core::BountyStatus::Open { return Ok(Outcome::Anomaly); }
+            let ts = i64::try_from(*new_deadline).map_err(|_| EngineError::Chain(ChainError::Decode(
+                format!("event {}: deadline {} is out of range", meta.event_id, new_deadline))))?;
+            let deadline = DateTime::from_timestamp(ts, 0).ok_or_else(|| EngineError::Chain(ChainError::Decode(
+                format!("event {}: deadline {} is not a valid timestamp", meta.event_id, new_deadline))))?;
+            bounties::apply_deadline_extended(&mut *conn, id, meta.event_id, deadline).await?;
+        }
+        ChainEvent::DisputeExpired { new_deadline, .. } => {
+            if status != escrow_core::BountyStatus::Disputed { return Ok(Outcome::Anomaly); }
+            let ts = i64::try_from(*new_deadline).map_err(|_| EngineError::Chain(ChainError::Decode(
+                format!("event {}: deadline {} is out of range", meta.event_id, new_deadline))))?;
+            let deadline = DateTime::from_timestamp(ts, 0).ok_or_else(|| EngineError::Chain(ChainError::Decode(
+                format!("event {}: deadline {} is not a valid timestamp", meta.event_id, new_deadline))))?;
+            bounties::apply_dispute_expired(&mut *conn, id, meta.event_id, deadline).await?;
+            disputes::mark_expired(&mut *conn, id).await?;
+        }
+        ChainEvent::Claimed { winner, .. } => {
+            if !matches!(status, escrow_core::BountyStatus::Released | escrow_core::BountyStatus::Resolved) { return Ok(Outcome::Anomaly); }
+            let confirmed = payouts::confirm_claimed_from_chain_returning(&mut *conn, id, meta.tx_hash, winner).await?;
+            if confirmed.is_empty() { return Ok(Outcome::Anomaly); }
+            for (payout_id, prev_status) in confirmed {
+                audit::log(&mut *conn, "indexer", "payout.confirmed", &format!("payout:{payout_id}"),
+                    &json!({ "from": prev_status, "to": "CONFIRMED", "txHash": meta.tx_hash, "claimed": true })).await?;
+            }
+            bounties::mark_event_applied(&mut *conn, id, meta.event_id).await?;
         }
         ChainEvent::Refunded { .. } => {
             if status != escrow_core::BountyStatus::Open {
@@ -190,11 +221,23 @@ pub async fn apply_event(conn: &mut PgConnection, ev: &ChainEvent, meta: &EventM
             bounties::apply_disputed(&mut *conn, id, meta.event_id).await?;
             disputes::mark_opened_onchain(&mut *conn, id).await?;
         }
-        ChainEvent::Resolved { winner, .. } => {
+        ChainEvent::Resolved { winner, winner_deferred, .. } => {
             if status != escrow_core::BountyStatus::Disputed {
                 return Ok(Outcome::Anomaly);
             }
             bounties::apply_resolved(&mut *conn, id, meta.event_id, meta.tx_hash, winner.as_deref()).await?;
+            if let Some(winner) = winner {
+                let changed = if *winner_deferred {
+                    payouts::defer_from_chain_returning(&mut *conn, id, meta.tx_hash, winner).await?
+                } else {
+                    payouts::confirm_from_chain_returning(&mut *conn, id, meta.tx_hash, winner).await?
+                };
+                for (payout_id, prev_status) in changed {
+                    let to = if *winner_deferred { "AWAITING_MAINTAINER" } else { "CONFIRMED" };
+                    audit::log(&mut *conn, "indexer", "payout.confirmed", &format!("payout:{payout_id}"),
+                        &json!({ "from": prev_status, "to": to, "txHash": meta.tx_hash, "deferred": winner_deferred })).await?;
+                }
+            }
             disputes::mark_resolved(&mut *conn, id).await?;
             disputes::promote_pending_resolutions_for_bounty(&mut *conn, id).await?;
         }
@@ -299,13 +342,14 @@ pub async fn poll_once(d: &IndexerDeps) -> Result<PollReport, EngineError> {
                     let Some(bounty_id) = ev.bounty_id() else { continue };
                     let bid = i64::try_from(bounty_id).unwrap_or(0);
                     jobs::enqueue_card_refresh(&mut *tx, bid).await?;
-                    if matches!(ev, ChainEvent::Released { .. }) {
+                    if matches!(ev, ChainEvent::Released { .. } | ChainEvent::ReleasedSplit { .. }) {
                         jobs::enqueue_payout_announcement(&mut *tx, bid).await?;
                     }
                     // The chain says a dispute was opened or resolved: tell the issue, once per event.
                     let dispute_kind = match &ev {
                         ChainEvent::Disputed { .. } => Some("disputed"),
                         ChainEvent::Resolved { .. } => Some("resolved"),
+                        ChainEvent::DisputeExpired { .. } => Some("expired"),
                         _ => None,
                     };
                     if let Some(kind) = dispute_kind {

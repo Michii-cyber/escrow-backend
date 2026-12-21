@@ -160,9 +160,11 @@ pub struct Payout {
     #[serde(serialize_with = "i64_string")]
     pub bounty_id: i64,
     pub pr_number: i32,
-    #[serde(serialize_with = "i64_string")]
-    pub winner_github_id: i64,
+    #[serde(serialize_with = "opt_i64_string")]
+    pub winner_github_id: Option<i64>,
     pub winner_address: Option<String>,
+    /// Net amount for split-release rows; NULL for legacy single-winner payouts.
+    pub payout_amount: Option<String>,
     pub status: String,
     pub idempotency_key: String,
     pub tx_hash: Option<String>,

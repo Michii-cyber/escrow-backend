@@ -166,40 +166,41 @@ pub async fn refresh_bounty_card(d: &SyncDeps, bounty_id: i64) -> Result<CardOut
 /// "Paid 4.85 XLM to @login (tx)" on the PR, once per bounty. Covers every release path (relayer or the
 /// maintainer signing). Marked in the audit log so a replayed event never comments twice.
 pub async fn announce_payout(d: &SyncDeps, bounty_id: i64) -> Result<bool, EngineError> {
-    let Some((b, repo)) = active_repo(&d.db.pool, bounty_id).await? else {
-        return Ok(false);
-    };
-    let (Some(tx), Some(winner)) = (b.close_tx.as_deref(), b.winner_address.as_deref()) else {
-        return Ok(false);
-    };
-    if b.status() != escrow_core::BountyStatus::Released {
-        return Ok(false);
-    }
+    let Some((b, repo)) = active_repo(&d.db.pool, bounty_id).await? else { return Ok(false); };
+    let Some(tx) = b.close_tx.as_deref() else { return Ok(false); };
+    if b.status() != escrow_core::BountyStatus::Released { return Ok(false); }
     let target = format!("bounty:{}", b.id);
-    if audit::exists(&d.db.pool, "payout.announced", &target).await? {
-        return Ok(false);
-    }
-    let payout = payouts::for_bounty(&d.db.pool, b.id).await?;
-    let linked = prs::for_bounty(&d.db.pool, b.id).await?;
-    let pr = payout.as_ref().and_then(|p| linked.iter().find(|l| l.number == p.pr_number));
-    let who = pr.map_or_else(
-        || format!("`{}…{}`", &winner[..winner.len().min(6)], &winner[winner.len().saturating_sub(4)..]),
-        |p| format!("@{}", p.author_login),
-    );
-    // a stored fee or amount outside the contract's bounds is a data error: say so instead of posting a wrong amount
-    let net = fees::net(b.amount_i128(), b.fee_bps as u32).map_err(|e| EngineError::Other(format!("fee for bounty {}: {e}", b.id)))?;
-    let body = format!(
-        "**Paid {} {} to {who}.** [Transaction {}…]({})",
-        display(net, 2),
-        d.tokens.symbol_for(&b.token),
-        &tx[..tx.len().min(8)],
-        d.explorer(tx)
-    );
-    d.gh.post_comment(repo.installation_id, &repo.full_name, payout.as_ref().map_or(b.issue_number, |p| p.pr_number), &body).await?;
+    if audit::exists(&d.db.pool, "payout.announced", &target).await? { return Ok(false); }
+    let all = payouts::all_for_bounty(&d.db.pool, b.id).await?;
+    let split: Vec<_> = all.iter().filter(|p| p.payout_amount.is_some()).collect();
+    let (body, issue_number) = if !split.is_empty() {
+        let mut lines = Vec::with_capacity(split.len());
+        for p in &split {
+            let address = p.winner_address.as_deref().unwrap_or("unknown recipient");
+            let short = format!("{}…{}", &address[..address.len().min(6)], &address[address.len().saturating_sub(4)..]);
+            let amount = p.payout_amount.as_deref().unwrap_or("0").parse::<i128>()
+                .map_err(|e| EngineError::Other(format!("split payout amount for bounty {}: {e}", b.id)))?;
+            let state = if p.status == "AWAITING_MAINTAINER" { " (claimable after trustline is available)" } else { "" };
+            lines.push(format!("- {}: **{} {}**{}", short, display(amount, 2), d.tokens.symbol_for(&b.token), state));
+        }
+        (format!("**Paid out to the following split winners:**\n{}\n[Transaction {}…]({})", lines.join("\n"), &tx[..tx.len().min(8)], d.explorer(tx)), b.issue_number)
+    } else {
+        let Some(winner) = b.winner_address.as_deref() else { return Ok(false); };
+        let payout = payouts::for_bounty(&d.db.pool, b.id).await?;
+        let linked = prs::for_bounty(&d.db.pool, b.id).await?;
+        let pr = payout.as_ref().and_then(|p| linked.iter().find(|l| l.number == p.pr_number));
+        let who = pr.map_or_else(
+            || format!("{}…{}", &winner[..winner.len().min(6)], &winner[winner.len().saturating_sub(4)..]),
+            |p| format!("@{}", p.author_login),
+        );
+        let net = fees::net(b.amount_i128(), b.fee_bps as u32).map_err(|e| EngineError::Other(format!("fee for bounty {}: {e}", b.id)))?;
+        let state = if payout.as_ref().is_some_and(|p| p.status == "AWAITING_MAINTAINER") { " (claimable after trustline is available)" } else { "" };
+        (format!("**Paid {} {} to {}{}.** [Transaction {}…]({})", display(net, 2), d.tokens.symbol_for(&b.token), who, state, &tx[..tx.len().min(8)], d.explorer(tx)), payout.as_ref().map_or(b.issue_number, |p| p.pr_number))
+    };
+    d.gh.post_comment(repo.installation_id, &repo.full_name, issue_number, &body).await?;
     audit::log(&d.db.pool, "system", "payout.announced", &target, &serde_json::json!({ "tx": tx })).await?;
     Ok(true)
 }
-
 /// Comments for the payout flow: on the PR when there is one, otherwise on the bounty's issue.
 pub struct GithubNotifier {
     pub db: Db,
@@ -243,6 +244,7 @@ pub fn dispute_comment_body(kind: &str, note: Option<&str>) -> String {
     match kind {
         "disputed" => "A dispute was opened on chain for this bounty. It is awaiting review by an admin.".into(),
         "resolved" => "The dispute on this bounty was resolved on chain.".into(),
+        "expired" => "The on-chain dispute period expired. The bounty has reopened and its refund deadline has been updated.".into(),
         "rejected" => format!("The dispute on this bounty was rejected by the arbiter: {}", note.unwrap_or_default()),
         other => note.unwrap_or(other).to_owned(),
     }
@@ -256,7 +258,13 @@ pub async fn post_dispute_comment(d: &SyncDeps, bounty_id: i64, body: &str, key:
         return Ok(false);
     }
     if let Some((b, repo)) = active_repo(&d.db.pool, bounty_id).await? {
-        d.gh.post_comment(repo.installation_id, &repo.full_name, b.issue_number, body).await?;
+        let mention = if body.starts_with("The on-chain dispute period expired") {
+            match b.maintainer_github_id {
+                Some(id) => users::by_github_id(&d.db.pool, id).await?.map(|u| format!("@{} ", u.github_login)).unwrap_or_default(),
+                None => String::new(),
+            }
+        } else { String::new() };
+        d.gh.post_comment(repo.installation_id, &repo.full_name, b.issue_number, &format!("{mention}{body}")).await?;
     }
     audit::log(&d.db.pool, "system", "dispute.commented", &target, &serde_json::json!({ "body": body })).await?;
     Ok(true)

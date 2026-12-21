@@ -27,7 +27,7 @@ pub async fn waiting<'e>(ex: impl PgExecutor<'e>) -> Result<Vec<WaitingPayout>, 
 pub async fn linked_after_reminder<'e>(ex: impl PgExecutor<'e>) -> Result<Vec<WaitingPayout>, sqlx::Error> {
     sqlx::query_as(
         "SELECT p.id AS payout_id, p.bounty_id, p.pr_number, p.created_at FROM payouts p
-         WHERE p.status <> 'PENDING_WALLET'
+         WHERE p.status IN ('QUEUED','SUBMITTED')
            AND EXISTS (SELECT 1 FROM payout_reminders r WHERE r.payout_id = p.id AND r.stage IN ('h1','h24','h72'))
            AND NOT EXISTS (SELECT 1 FROM payout_reminders r WHERE r.payout_id = p.id AND r.stage = 'linked')
          LIMIT 500",
