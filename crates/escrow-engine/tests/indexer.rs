@@ -502,6 +502,107 @@ async fn an_unparseable_ledger_closed_at_is_stamped_with_now_instead_of_silently
     assert!(b.created_at > Utc::now() - Duration::seconds(60), "the fallback stamp is the current time: {:?}", b.created_at);
 }
 
+
+/// #312: deadline extensions update the stored deadline and replay does not apply them twice.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn deadline_extended_updates_bounty_deadline_and_is_replay_safe(pool: PgPool) {
+    let w = World::new(pool.clone());
+    tracked_repo(&w).await;
+    let m = addr(1);
+    w.events.push_page(vec![funded(&fund(4, &m, 3), 100, 1)], &event_id(100, 1), 100);
+    poll_once(&w.indexer()).await.unwrap();
+    let old = bounties::get(&pool, 4).await.unwrap().unwrap().deadline;
+    let extended = old.timestamp() + 7 * 24 * 60 * 60;
+    w.events.push_page(vec![deadline_extended(4, old.timestamp() as u64, extended as u64, 110, 1)], &event_id(110, 1), 110);
+    assert_eq!(poll_once(&w.indexer()).await.unwrap().applied, 1);
+    assert_eq!(bounties::get(&pool, 4).await.unwrap().unwrap().deadline.timestamp(), extended);
+    webhooks::delete_cursor(&pool, CURSOR_ID).await.unwrap();
+    w.events.push_page(vec![deadline_extended(4, old.timestamp() as u64, extended as u64, 110, 1)], &event_id(110, 1), 110);
+    assert_eq!(poll_once(&w.indexer()).await.unwrap().applied, 0);
+}
+
+/// #313: expiry reopens the bounty, closes the dispute row, and queues a maintainer comment.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn dispute_expired_reopens_bounty_and_closes_dispute(pool: PgPool) {
+    let w = World::new(pool.clone());
+    tracked_repo(&w).await;
+    let m = addr(1);
+    w.events.push_page(vec![funded(&fund(4, &m, 3), 100, 1)], &event_id(100, 1), 100);
+    poll_once(&w.indexer()).await.unwrap();
+    disputes::create(&pool, 4, 500, "needs review").await.unwrap();
+    w.events.push_page(vec![disputed(4, &addr(8), 110, 1)], &event_id(110, 1), 110);
+    poll_once(&w.indexer()).await.unwrap();
+    let reopened_deadline = 1_796_000_000i64;
+    w.events.push_page(vec![dispute_expired(4, reopened_deadline as u64, 120, 1)], &event_id(120, 1), 120);
+    assert_eq!(poll_once(&w.indexer()).await.unwrap().applied, 1);
+    let bounty = bounties::get(&pool, 4).await.unwrap().unwrap();
+    assert_eq!((bounty.status.as_str(), bounty.deadline.timestamp()), ("OPEN", reopened_deadline));
+    assert!(disputes::open_for_bounty(&pool, 4).await.unwrap().is_none());
+    assert_eq!(count(&pool, &jobs_of("dispute.comment")).await, 2);
+}
+
+/// #314: a split release records every recipient, including deferred shares.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn released_split_records_two_and_five_winners(pool: PgPool) {
+    let w = World::new(pool.clone());
+    tracked_repo(&w).await;
+    let m = addr(1);
+    let mut ledger = 100u32;
+    for (bounty_id, count_winners) in [(4u64, 2usize), (5u64, 5usize)] {
+        w.events.push_page(vec![funded(&fund(bounty_id, &m, bounty_id), ledger, 1)], &event_id(ledger, 1), ledger);
+        poll_once(&w.indexer()).await.unwrap();
+        let winners = (10..10 + count_winners as u8).map(|seed| (addr(seed), 10_000_000i128 + i128::from(seed))).collect::<Vec<_>>();
+        let refs = winners.iter().map(|(address, amount)| (address.as_str(), *amount)).collect::<Vec<_>>();
+        let deferred = if count_winners == 5 { vec![winners[4].0.as_str()] } else { vec![] };
+        ledger += 10;
+        let release_ledger = ledger;
+        ledger += 10;
+        w.events.push_page(vec![released_split(bounty_id, &refs, &deferred, release_ledger, 1)], &event_id(release_ledger, 1), release_ledger);
+        assert_eq!(poll_once(&w.indexer()).await.unwrap().applied, 1);
+        assert_eq!(bounties::get(&pool, bounty_id as i64).await.unwrap().unwrap().status, "RELEASED");
+        let rows = payouts::all_for_bounty(&pool, bounty_id as i64).await.unwrap();
+        assert_eq!(rows.len(), count_winners);
+        assert!(rows.iter().all(|p| p.payout_amount.is_some() && p.winner_address.is_some()));
+        assert!(escrow_engine::sync::announce_payout(&w.sync(), bounty_id as i64).await.unwrap());
+        let comment = w.gh.bodies().last().cloned().unwrap();
+        for (address, _) in &winners {
+            let short = format!("{}…{}", &address[..6], &address[address.len()-4..]);
+            assert!(comment.contains(&short), "paid comment should list {address}: {comment}");
+        }
+        if count_winners == 5 {
+            assert_eq!(rows.iter().filter(|p| p.status == "AWAITING_MAINTAINER").count(), 1);
+        }
+    }
+}
+
+/// #315: a deferred payout is only confirmed once the winner's Claimed event is indexed.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn claimed_confirms_deferred_payout_and_stops_wallet_reminders(pool: PgPool) {
+    let w = World::new(pool.clone());
+    tracked_repo(&w).await;
+    let m = addr(1);
+    let winner = addr(2);
+    w.events.push_page(vec![funded(&fund(4, &m, 3), 100, 1)], &event_id(100, 1), 100);
+    poll_once(&w.indexer()).await.unwrap();
+    let p = payouts::create_pending(&pool, 4, 7, 900).await.unwrap().unwrap();
+    payouts::release_from_pending(&pool, &p.id, PayoutStatus::AwaitingMaintainer, &winner).await.unwrap();
+    let release = released_deferred(4, &winner, &addr(9), 110, 1);
+    w.events.push_page(vec![release], &event_id(110, 1), 110);
+    assert_eq!(poll_once(&w.indexer()).await.unwrap().applied, 1);
+    assert_eq!(payouts::get(&pool, &p.id).await.unwrap().unwrap().status, "AWAITING_MAINTAINER");
+    let claim = claimed(4, &winner, 48_500_000, 120, 1);
+    let claim_hash = claim.tx_hash.clone();
+    w.events.push_page(vec![claim], &event_id(120, 1), 120);
+    assert_eq!(poll_once(&w.indexer()).await.unwrap().applied, 1);
+    let confirmed = payouts::get(&pool, &p.id).await.unwrap().unwrap();
+    assert_eq!((confirmed.status.as_str(), confirmed.tx_hash.as_deref()), ("CONFIRMED", Some(claim_hash.as_str())));
+    assert!(escrow_db::payout_reminders::waiting(&pool).await.unwrap().is_empty());
+    webhooks::delete_cursor(&pool, CURSOR_ID).await.unwrap();
+    w.events.push_page(vec![claimed(4, &winner, 48_500_000, 120, 1)], &event_id(120, 1), 120);
+    let replay = poll_once(&w.indexer()).await.unwrap();
+    assert_eq!((replay.applied, replay.anomalies), (0, 0), "the claimed event is stale on replay");
+}
+
 // #317: a fee withdrawal is audited with where it happened, totalled per token, and not counted twice on replay.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn fee_withdrawals_are_audited_once_and_totalled_per_token(pool: PgPool) {

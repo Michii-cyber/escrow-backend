@@ -69,6 +69,7 @@ text_enum!(
         OpenedOnchain => "opened_onchain", "Dispute open", Warning,
         Resolved => "resolved", "Dispute resolved", Success,
         Rejected => "rejected", "Dispute rejected", Error,
+        Expired => "expired", "Dispute expired", Warning,
     }
 );
 
@@ -144,7 +145,7 @@ mod tests {
         let dispute: Vec<_> = DisputeStatus::ALL.iter().map(|s| (s.label(), s.kind())).collect();
         assert_eq!(
             dispute,
-            [("Dispute requested", Pending), ("Dispute open", Warning), ("Dispute resolved", Success), ("Dispute rejected", Error)]
+            [("Dispute requested", Pending), ("Dispute open", Warning), ("Dispute resolved", Success), ("Dispute rejected", Error), ("Dispute expired", Warning)]
         );
         assert_eq!(serde_json::to_string(&Warning).unwrap(), "\"warning\"");
     }

@@ -279,6 +279,16 @@ pub async fn update_from_chain<'e>(
 
 // ---- state transitions, applied by the indexer only ----
 
+pub async fn mark_event_applied<'e>(ex: impl PgExecutor<'e>, id: i64, event_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE bounties SET last_event_id = $2, updated_at = now() WHERE id = $1")
+        .bind(id).bind(event_id).execute(ex).await.map(|_| ())
+}
+
+pub async fn apply_deadline_extended<'e>(ex: impl PgExecutor<'e>, id: i64, event_id: &str, deadline: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE bounties SET deadline = $3, last_event_id = $2, updated_at = now() WHERE id = $1")
+        .bind(id).bind(event_id).bind(deadline).execute(ex).await.map(|_| ())
+}
+
 pub async fn apply_released<'e>(
     ex: impl PgExecutor<'e>,
     id: i64,
@@ -300,6 +310,11 @@ pub async fn apply_released<'e>(
     .map(|_| ())
 }
 
+pub async fn apply_released_split<'e>(ex: impl PgExecutor<'e>, id: i64, event_id: &str, tx: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE bounties SET status = 'RELEASED', winner_address = NULL, winner_github_id = NULL, close_tx = $3, last_event_id = $2, updated_at = now() WHERE id = $1")
+        .bind(id).bind(event_id).bind(tx).execute(ex).await.map(|_| ())
+}
+
 pub async fn apply_refunded<'e>(ex: impl PgExecutor<'e>, id: i64, event_id: &str, tx: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE bounties SET status = 'REFUNDED', close_tx = $3, last_event_id = $2, updated_at = now() WHERE id = $1")
         .bind(id)
@@ -317,6 +332,11 @@ pub async fn apply_disputed<'e>(ex: impl PgExecutor<'e>, id: i64, event_id: &str
         .execute(ex)
         .await
         .map(|_| ())
+}
+
+pub async fn apply_dispute_expired<'e>(ex: impl PgExecutor<'e>, id: i64, event_id: &str, new_deadline: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE bounties SET status = 'OPEN', deadline = $3, last_event_id = $2, updated_at = now() WHERE id = $1")
+        .bind(id).bind(event_id).bind(new_deadline).execute(ex).await.map(|_| ())
 }
 
 pub async fn apply_resolved<'e>(
