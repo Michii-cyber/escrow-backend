@@ -143,7 +143,7 @@ pub fn resolved(id: u64, winner: Option<&str>, ledger: u32, n: u32) -> RawEvent 
     raw(
         "resolved",
         id,
-        map(vec![("winner", winner.map_or(ScVal::Void, a)), ("winner_net", i128v(1)), ("fee", i128v(0)), ("maintainer_amount", i128v(1))]),
+        map(vec![("winner", winner.map_or(ScVal::Void, a)), ("winner_net", i128v(1)), ("fee", i128v(0)), ("maintainer_amount", i128v(1)), ("winner_deferred", ScVal::Bool(false))]),
         ledger,
         n,
     )
