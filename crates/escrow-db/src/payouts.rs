@@ -1,5 +1,5 @@
-//! Payout bookkeeping. One payout per bounty: the idempotency key `release:<bounty_id>` is unique, so a
-//! second merged PR can never create a second payout. Every status change is a guarded UPDATE.
+//! Payout bookkeeping. Single-winner releases use `release:<bounty_id>`; split releases use one
+//! `release:<bounty_id>:<winner>` row per recipient. Every status change is a guarded UPDATE.
 
 use crate::{is_unique_violation, models::Payout, new_id};
 use chrono::{DateTime, Utc};
