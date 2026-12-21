@@ -296,7 +296,7 @@ mod tests {
         ]);
         assert_eq!(
             decode_event(&topics("released", Some(4)), &rel).unwrap(),
-            Some(ChainEvent::Released { id: 4, winner: a.address(), net: 48_500_000, fee: 1_500_000, caller: b.address() })
+            Some(ChainEvent::Released { id: 4, winner: a.address(), net: 48_500_000, fee: 1_500_000, caller: b.address(), deferred: false, pr_number: 7 })
         );
         let refd = map_of(vec![("amount", i128v(7))]);
         assert_eq!(decode_event(&topics("refunded", Some(5)), &refd).unwrap(), Some(ChainEvent::Refunded { id: 5, amount: 7 }));
@@ -317,6 +317,29 @@ mod tests {
         assert!(
             matches!(decode_event(&topics("resolved", Some(6)), &split2).unwrap(), Some(ChainEvent::Resolved { winner: Some(w), .. }) if w == a.address())
         );
+    }
+
+    #[test]
+    fn decodes_deadline_dispute_split_and_claim_events() {
+        let (_, winner) = identity(3);
+        let (_, caller) = identity(4);
+        let payout = map_of(vec![("winner", address(&winner.address()).unwrap()), ("amount", i128v(42))]);
+        let split = map_of(vec![
+            ("payouts", ScVal::Vec(Some(ScVec(vec![payout].try_into().unwrap())))),
+            ("fee", i128v(3)), ("caller", address(&caller.address()).unwrap()),
+            ("deferred", ScVal::Vec(Some(ScVec(vec![address(&winner.address()).unwrap()].try_into().unwrap())))),
+        ]);
+        assert_eq!(decode_event(&topics("released_split", Some(8)), &split).unwrap(),
+            Some(ChainEvent::ReleasedSplit { id: 8, payouts: vec![SplitPayout { winner: winner.address(), amount: 42 }], deferred: vec![winner.address()] }));
+        let deadline = map_of(vec![("old_deadline", u64v(10)), ("new_deadline", u64v(20))]);
+        assert_eq!(decode_event(&topics("deadline_extended", Some(8)), &deadline).unwrap(),
+            Some(ChainEvent::DeadlineExtended { id: 8, old_deadline: 10, new_deadline: 20 }));
+        let expired = map_of(vec![("new_deadline", u64v(30))]);
+        assert_eq!(decode_event(&topics("dispute_expired", Some(8)), &expired).unwrap(),
+            Some(ChainEvent::DisputeExpired { id: 8, new_deadline: 30 }));
+        let claimed = map_of(vec![("winner", address(&winner.address()).unwrap()), ("net", i128v(42))]);
+        assert_eq!(decode_event(&topics("claimed", Some(8)), &claimed).unwrap(),
+            Some(ChainEvent::Claimed { id: 8, winner: winner.address(), net: 42 }));
     }
 
     #[test]
