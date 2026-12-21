@@ -279,6 +279,11 @@ pub async fn update_from_chain<'e>(
 
 // ---- state transitions, applied by the indexer only ----
 
+pub async fn mark_event_applied<'e>(ex: impl PgExecutor<'e>, id: i64, event_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE bounties SET last_event_id = $2, updated_at = now() WHERE id = $1")
+        .bind(id).bind(event_id).execute(ex).await.map(|_| ())
+}
+
 pub async fn apply_deadline_extended<'e>(ex: impl PgExecutor<'e>, id: i64, event_id: &str, deadline: DateTime<Utc>) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE bounties SET deadline = $3, last_event_id = $2, updated_at = now() WHERE id = $1")
         .bind(id).bind(event_id).bind(deadline).execute(ex).await.map(|_| ())
