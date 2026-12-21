@@ -148,7 +148,13 @@ pub async fn mark_opened_onchain<'e>(ex: impl PgExecutor<'e>, bounty_id: i64) ->
         .map(|r| r.rows_affected())
 }
 
-/// The contract emitted `resolved`.
+/// The contract emitted dispute_expired: the dispute is closed without an arbiter resolution.
+pub async fn mark_expired<'e>(ex: impl PgExecutor<'e>, bounty_id: i64) -> Result<u64, sqlx::Error> {
+    sqlx::query("UPDATE disputes SET status = 'expired', resolution_note = COALESCE(resolution_note, 'Dispute expired on chain; bounty reopened.'), updated_at = now() WHERE bounty_id = $1 AND status IN ('requested','opened_onchain')")
+        .bind(bounty_id).execute(ex).await.map(|r| r.rows_affected())
+}
+
+/// The contract emitted resolved.
 pub async fn mark_resolved<'e>(ex: impl PgExecutor<'e>, bounty_id: i64) -> Result<u64, sqlx::Error> {
     sqlx::query(
         "UPDATE disputes SET status = 'resolved', updated_at = now() WHERE bounty_id = $1 AND status IN ('requested','opened_onchain')",
