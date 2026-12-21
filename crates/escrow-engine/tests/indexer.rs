@@ -554,7 +554,6 @@ async fn released_split_records_two_and_five_winners(pool: PgPool) {
         let winners = (10..10 + count_winners as u8).map(|seed| (addr(seed), 10_000_000i128 + i128::from(seed))).collect::<Vec<_>>();
         let refs = winners.iter().map(|(address, amount)| (address.as_str(), *amount)).collect::<Vec<_>>();
         let deferred = if count_winners == 5 { vec![winners[4].0.as_str()] } else { vec![] };
-        let fund_ledger = ledger;
         ledger += 10;
         let release_ledger = ledger;
         ledger += 10;
