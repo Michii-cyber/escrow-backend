@@ -6,7 +6,7 @@
 
 use crate::{
     error::ChainError,
-    scval::{Fields, read_address, read_i128, read_symbol, read_u64},
+    scval::{Fields, read_address, read_symbol, read_u64},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use stellar_xdr::{Limits, ReadXdr, ScVal, ScVec};
