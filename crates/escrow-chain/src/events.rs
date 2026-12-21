@@ -308,7 +308,7 @@ mod tests {
         let split = map_of(vec![("winner", ScVal::Void), ("winner_net", i128v(0)), ("fee", i128v(0)), ("maintainer_amount", i128v(100)), ("winner_deferred", boolv(false))]);
         assert_eq!(
             decode_event(&topics("resolved", Some(6)), &split).unwrap(),
-            Some(ChainEvent::Resolved { id: 6, winner: None, winner_net: 0, fee: 0, maintainer_amount: 100 })
+            Some(ChainEvent::Resolved { id: 6, winner: None, winner_net: 0, fee: 0, maintainer_amount: 100, winner_deferred: false })
         );
         let split2 = map_of(vec![
             ("winner", address(&a.address()).unwrap()),
