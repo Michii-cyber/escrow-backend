@@ -10,8 +10,7 @@ use stellar_xdr::{
 
 pub const BASE_FEE: u32 = 100;
 /// Functions of the escrow contract that a user wallet may submit through us.
-pub const SUBMITTABLE_FUNCTIONS: [&str; 6] = ["fund_bounty", "release", "refund", "extend_deadline", "open_dispute", "resolve"];
-pub const SUBMITTABLE_FUNCTIONS: [&str; 6] = ["fund_bounty", "release", "refund", "top_up", "open_dispute", "resolve"];
+pub const SUBMITTABLE_FUNCTIONS: [&str; 7] = ["fund_bounty", "release", "refund", "extend_deadline", "top_up", "open_dispute", "resolve"];
 
 pub fn network_id(passphrase: &str) -> [u8; 32] {
     Sha256::digest(passphrase.as_bytes()).into()

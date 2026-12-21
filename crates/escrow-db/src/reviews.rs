@@ -100,3 +100,30 @@ pub async fn count_for_repo_since<'e>(ex: impl PgExecutor<'e>, repo_id: i64, sin
     .fetch_one(ex)
     .await
 }
+
+/// Retention (#18): deletes up to `limit` reviews created before `before` whose PR is linked to bounties that are
+/// all closed (`RELEASED`, `REFUNDED` or `RESOLVED`). A review is kept while any linked bounty is still open, has
+/// a payout that is not `CONFIRMED`, or has a dispute (disputes keep their evidence indefinitely). Reviews of PRs
+/// linked to no bounty are kept too: nothing says their bounty is over.
+pub async fn prune_closed<'e>(ex: impl PgExecutor<'e>, before: DateTime<Utc>, limit: i64) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM ai_reviews WHERE id IN (
+             SELECT r.id FROM ai_reviews r
+             WHERE r.created_at < $1
+               AND EXISTS (SELECT 1 FROM pull_request_bounties l WHERE l.pr_id = r.pr_id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM pull_request_bounties l JOIN bounties b ON b.id = l.bounty_id
+                   WHERE l.pr_id = r.pr_id
+                     AND (b.status NOT IN ('RELEASED', 'REFUNDED', 'RESOLVED')
+                          OR EXISTS (SELECT 1 FROM payouts p WHERE p.bounty_id = b.id AND p.status <> 'CONFIRMED')
+                          OR EXISTS (SELECT 1 FROM disputes d WHERE d.bounty_id = b.id))
+               )
+             ORDER BY r.created_at LIMIT $2
+         )",
+    )
+    .bind(before)
+    .bind(limit)
+    .execute(ex)
+    .await
+    .map(|r| r.rows_affected())
+}

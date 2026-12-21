@@ -163,9 +163,28 @@ pub async fn count_pending<'e>(ex: impl PgExecutor<'e>) -> Result<i64, sqlx::Err
     sqlx::query_scalar("SELECT count(*) FROM jobs WHERE status IN ('queued','running')").fetch_one(ex).await
 }
 
-/// Housekeeping: finished jobs older than `before` are deleted.
-pub async fn purge_done<'e>(ex: impl PgExecutor<'e>, before: DateTime<Utc>) -> Result<u64, sqlx::Error> {
-    sqlx::query("DELETE FROM jobs WHERE status = 'done' AND updated_at < $1").bind(before).execute(ex).await.map(|r| r.rows_affected())
+/// Retention (#18): deletes up to `limit` finished (`done`) jobs last updated before `before`.
+pub async fn prune_done<'e>(ex: impl PgExecutor<'e>, before: DateTime<Utc>, limit: i64) -> Result<u64, sqlx::Error> {
+    prune_status(ex, "done", before, limit).await
+}
+
+/// Retention (#18): deletes up to `limit` jobs that gave up (`dead`) and were last updated before `before`.
+pub async fn prune_dead<'e>(ex: impl PgExecutor<'e>, before: DateTime<Utc>, limit: i64) -> Result<u64, sqlx::Error> {
+    prune_status(ex, "dead", before, limit).await
+}
+
+async fn prune_status<'e>(ex: impl PgExecutor<'e>, status: &str, before: DateTime<Utc>, limit: i64) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM jobs WHERE id IN (
+             SELECT id FROM jobs WHERE status = $1 AND updated_at < $2 ORDER BY updated_at LIMIT $3
+         )",
+    )
+    .bind(status)
+    .bind(before)
+    .bind(limit)
+    .execute(ex)
+    .await
+    .map(|r| r.rows_affected())
 }
 
 /// A job that can never succeed (bad payload, permission denied): park it as dead right away, keeping the reason.

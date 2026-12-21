@@ -117,7 +117,7 @@ async fn sessions_expire_and_can_be_revoked(pool: PgPool) {
     assert!(sessions::user_for(&pool, "hash-live", now).await.unwrap().is_some());
     assert!(sessions::user_for(&pool, "hash-dead", now).await.unwrap().is_none());
     assert!(sessions::user_for(&pool, "nope", now).await.unwrap().is_none());
-    assert_eq!(sessions::purge_expired(&pool, now).await.unwrap(), 1);
+    assert_eq!(sessions::prune_expired(&pool, now, 100).await.unwrap(), 1);
     sessions::delete(&pool, "hash-live").await.unwrap();
     assert!(sessions::user_for(&pool, "hash-live", now).await.unwrap().is_none());
 }
@@ -559,7 +559,7 @@ async fn failures_back_off_then_die_and_success_completes(pool: PgPool) {
     let ok = jobs::claim(&pool, &["k"], 60).await.unwrap().unwrap();
     jobs::complete(&pool, ok.id).await.unwrap();
     assert_eq!(jobs::count_pending(&pool).await.unwrap(), 0);
-    assert_eq!(jobs::purge_done(&pool, Utc::now() + Duration::hours(1)).await.unwrap(), 1);
+    assert_eq!(jobs::prune_done(&pool, Utc::now() + Duration::hours(1), 100).await.unwrap(), 1);
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -769,4 +769,221 @@ async fn dead_jobs_can_be_listed_and_requeued_with_fresh_attempts(pool: PgPool) 
     // Requeuing when another queued job already holds the same dedupe_key returns DuplicateQueued.
     jobs::enqueue(&pool, "card.refresh", &serde_json::json!({"bountyId": 4}), Utc::now(), 5, Some("card:4")).await.unwrap();
     assert_eq!(jobs::requeue_dead(&pool, j2.id).await.unwrap(), jobs::RequeueOutcome::DuplicateQueued);
+}
+
+// ================= data retention (#18) =================
+
+async fn delivery(pool: &PgPool, id: &str, days_ago: i64, processed: bool, error: Option<&str>) {
+    sqlx::query(
+        "INSERT INTO webhook_deliveries (id, event, received_at, processed_at, error)
+         VALUES ($1, 'issue_comment', now() - make_interval(days => $2::INT), CASE WHEN $3 THEN now() END, $4)",
+    )
+    .bind(id)
+    .bind(i32::try_from(days_ago).unwrap())
+    .bind(processed)
+    .bind(error)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn finished_job(pool: &PgPool, status: &str, days_ago: i64) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO jobs (kind, payload, status, updated_at) VALUES ('k', '{}', $1, now() - make_interval(days => $2::INT)) RETURNING id",
+    )
+    .bind(status)
+    .bind(i32::try_from(days_ago).unwrap())
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn ids(pool: &PgPool, sql: &str) -> Vec<String> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string())).fetch_all(pool).await.unwrap()
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn webhook_deliveries_are_pruned_only_when_delivered_and_past_the_window(pool: PgPool) {
+    delivery(&pool, "old-ok", 31, true, None).await;
+    delivery(&pool, "new-ok", 29, true, None).await;
+    delivery(&pool, "old-failed", 31, true, Some("boom")).await;
+    delivery(&pool, "old-queued", 31, false, None).await;
+    let cutoff = Utc::now() - Duration::days(30);
+    assert_eq!(webhooks::prune_delivered(&pool, cutoff, 100).await.unwrap(), 1);
+    assert_eq!(
+        ids(&pool, "SELECT id FROM webhook_deliveries ORDER BY id").await,
+        ["new-ok", "old-failed", "old-queued"],
+        "failed deliveries stay redeliverable and queued ones are still in flight"
+    );
+    assert_eq!(webhooks::prune_delivered(&pool, cutoff, 100).await.unwrap(), 0, "re-running removes nothing");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn prunes_honour_the_batch_limit(pool: PgPool) {
+    for i in 0..5 {
+        delivery(&pool, &format!("d{i}"), 40, true, None).await;
+    }
+    let cutoff = Utc::now() - Duration::days(30);
+    let batches: Vec<u64> = {
+        let mut v = vec![];
+        for _ in 0..4 {
+            v.push(webhooks::prune_delivered(&pool, cutoff, 2).await.unwrap());
+        }
+        v
+    };
+    assert_eq!(batches, [2, 2, 1, 0]);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn done_and_dead_jobs_have_their_own_windows(pool: PgPool) {
+    let old_done = finished_job(&pool, "done", 15).await;
+    let new_done = finished_job(&pool, "done", 13).await;
+    let old_dead = finished_job(&pool, "dead", 91).await;
+    let new_dead = finished_job(&pool, "dead", 15).await;
+    jobs::enqueue(&pool, "k", &serde_json::json!({}), Utc::now() - Duration::days(200), 5, None).await.unwrap();
+    let now = Utc::now();
+    assert_eq!(jobs::prune_done(&pool, now - Duration::days(14), 100).await.unwrap(), 1);
+    assert_eq!(jobs::prune_dead(&pool, now - Duration::days(90), 100).await.unwrap(), 1);
+    for (id, kept) in [(old_done, false), (new_done, true), (old_dead, false), (new_dead, true)] {
+        assert_eq!(jobs::get(&pool, id).await.unwrap().is_some(), kept, "job {id}");
+    }
+    assert_eq!(jobs::count_pending(&pool).await.unwrap(), 1, "queued jobs are never pruned");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn sessions_and_challenges_are_pruned_a_week_after_expiry(pool: PgPool) {
+    let u = users::upsert_github(&pool, 1, "a", None, false).await.unwrap();
+    let now = Utc::now();
+    sessions::create(&pool, "expired-long-ago", &u.id, now - Duration::days(8)).await.unwrap();
+    sessions::create(&pool, "expired-recently", &u.id, now - Duration::days(1)).await.unwrap();
+    sessions::create(&pool, "live", &u.id, now + Duration::days(1)).await.unwrap();
+    sessions::create_challenge(&pool, "c-old", &u.id, "GA", "m", "n1", now - Duration::days(8)).await.unwrap();
+    sessions::create_challenge(&pool, "c-new", &u.id, "GA", "m", "n2", now - Duration::days(1)).await.unwrap();
+    let cutoff = now - Duration::days(7);
+    assert_eq!(sessions::prune_expired(&pool, cutoff, 100).await.unwrap(), 1);
+    assert_eq!(sessions::prune_challenges(&pool, cutoff, 100).await.unwrap(), 1);
+    assert_eq!(ids(&pool, "SELECT id FROM sessions ORDER BY id").await, ["expired-recently", "live"]);
+    assert_eq!(ids(&pool, "SELECT id FROM wallet_challenges").await, ["c-new"]);
+}
+
+/// PR `pr_id`, linked to `bounty_id` when given, with one AI review made `days_ago` days ago.
+async fn reviewed_pr(pool: &PgPool, bounty_id: Option<i64>, pr_id: i64, days_ago: i64) {
+    prs::upsert(
+        pool,
+        &prs::PrUpsert {
+            id: pr_id,
+            number: 1,
+            author_github_id: 9,
+            author_login: "dev",
+            head_sha: "sha",
+            state: "merged",
+            merged_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    if let Some(b) = bounty_id {
+        prs::link(pool, pr_id, b).await.unwrap();
+    }
+    let r = reviews::upsert(
+        pool,
+        &reviews::NewReview {
+            pr_id,
+            head_sha: "sha",
+            model: "m",
+            verdict: "likely_meets",
+            score: 90,
+            result: &serde_json::json!({ "summary": "personal data" }),
+            flags: &[],
+            input_tokens: 1,
+            output_tokens: 1,
+            comment_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE ai_reviews SET created_at = now() - make_interval(days => $2::INT) WHERE id = $1")
+        .bind(&r.id)
+        .bind(i32::try_from(days_ago).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn ai_reviews_are_pruned_only_for_closed_bounties_nothing_still_needs(pool: PgPool) {
+    seed_repo(&pool).await;
+    for (id, status) in [(1, "RELEASED"), (2, "OPEN"), (3, "RESOLVED"), (4, "REFUNDED"), (5, "RELEASED"), (6, "REFUNDED")] {
+        bounty(&pool, id, i32::try_from(id).unwrap(), 100, 14).await;
+        sqlx::query("UPDATE bounties SET status = $2 WHERE id = $1").bind(id).bind(status).execute(&pool).await.unwrap();
+    }
+    // 1: released and paid -> pruned
+    let paid = payouts::create_pending(&pool, 1, 1, 900).await.unwrap().unwrap();
+    sqlx::query("UPDATE payouts SET status = 'CONFIRMED' WHERE id = $1").bind(&paid.id).execute(&pool).await.unwrap();
+    reviewed_pr(&pool, Some(1), 1001, 181).await;
+    // 2: still open -> kept
+    reviewed_pr(&pool, Some(2), 1002, 181).await;
+    // 3: resolved through a dispute -> kept (disputes keep their evidence)
+    disputes::create(&pool, 3, 9, "why").await.unwrap();
+    reviewed_pr(&pool, Some(3), 1003, 181).await;
+    // 4: refunded but its payout never confirmed -> kept
+    payouts::create_pending(&pool, 4, 1, 900).await.unwrap().unwrap();
+    reviewed_pr(&pool, Some(4), 1004, 181).await;
+    // 5: released, but the review is inside the window -> kept
+    reviewed_pr(&pool, Some(5), 1005, 179).await;
+    // a PR linked to no bounty -> kept
+    reviewed_pr(&pool, None, 1007, 181).await;
+    // a PR linked to a closed and an open bounty -> kept
+    reviewed_pr(&pool, Some(6), 1008, 181).await;
+    prs::link(&pool, 1008, 2).await.unwrap();
+
+    let cutoff = Utc::now() - Duration::days(180);
+    assert_eq!(reviews::prune_closed(&pool, cutoff, 100).await.unwrap(), 1);
+    let left: Vec<i64> = sqlx::query_scalar("SELECT pr_id FROM ai_reviews ORDER BY pr_id").fetch_all(&pool).await.unwrap();
+    assert_eq!(left, [1002, 1003, 1004, 1005, 1007, 1008]);
+    assert_eq!(reviews::prune_closed(&pool, cutoff, 100).await.unwrap(), 0, "idempotent");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn deletion_blockers_count_open_bounties_unpaid_payouts_and_open_disputes(pool: PgPool) {
+    seed_repo(&pool).await;
+    let maintainer = users::upsert_github(&pool, 500, "maint", None, false).await.unwrap();
+    let winner = users::upsert_github(&pool, 900, "win", None, false).await.unwrap();
+    let bystander = users::upsert_github(&pool, 1, "nobody", None, false).await.unwrap();
+    bounty(&pool, 4, 3, 100, 14).await; // maintainer_github_id 500
+    payouts::create_pending(&pool, 4, 7, 900).await.unwrap().unwrap();
+    disputes::create(&pool, 4, 900, "r").await.unwrap();
+
+    let b = users::deletion_blockers(&pool, &maintainer).await.unwrap();
+    assert_eq!((b.open_bounties, b.unpaid_payouts, b.open_disputes), (1, 0, 0));
+    let b = users::deletion_blockers(&pool, &winner).await.unwrap();
+    assert_eq!((b.open_bounties, b.unpaid_payouts, b.open_disputes), (0, 1, 1));
+    assert!(users::deletion_blockers(&pool, &bystander).await.unwrap().is_empty());
+
+    // a wallet-matched maintainer counts too, before the GitHub id is backfilled
+    users::set_wallet(&pool, &bystander.id, "GMAINTAINER", Utc::now()).await.unwrap();
+    let bystander = users::get(&pool, &bystander.id).await.unwrap().unwrap();
+    assert_eq!(users::deletion_blockers(&pool, &bystander).await.unwrap().open_bounties, 1);
+
+    // once closed and paid, nothing blocks
+    sqlx::query("UPDATE bounties SET status = 'RELEASED'").execute(&pool).await.unwrap();
+    sqlx::query("UPDATE payouts SET status = 'CONFIRMED'").execute(&pool).await.unwrap();
+    sqlx::query("UPDATE disputes SET status = 'resolved'").execute(&pool).await.unwrap();
+    for u in [&maintainer, &winner, &bystander] {
+        assert!(users::deletion_blockers(&pool, u).await.unwrap().is_empty(), "{}", u.github_login);
+    }
+    // a failed payout on a closed bounty can no longer be paid, so it does not block either
+    sqlx::query("UPDATE payouts SET status = 'FAILED'").execute(&pool).await.unwrap();
+    assert!(users::deletion_blockers(&pool, &winner).await.unwrap().is_empty());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn anonymising_a_user_keeps_the_row_and_github_id(pool: PgPool) {
+    let u = users::upsert_github(&pool, 42, "octocat", Some("https://a/42"), true).await.unwrap();
+    users::set_wallet(&pool, &u.id, "GWALLET", Utc::now()).await.unwrap();
+    let a = users::anonymise(&pool, &u.id).await.unwrap().unwrap();
+    assert_eq!(a.github_login, format!("deleted-{}", &u.id[u.id.len() - 8..]));
+    assert_eq!((a.github_id, a.avatar_url, a.wallet, a.wallet_linked_at, a.is_admin), (42, None, None, None, false));
+    assert!(users::by_wallet(&pool, "GWALLET").await.unwrap().is_none());
+    assert!(users::anonymise(&pool, "missing").await.unwrap().is_none());
 }

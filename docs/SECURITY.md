@@ -38,6 +38,24 @@ The contract bounds (1): the relayer can only call `release`, only on a bounty w
 | **Supply chain** | `Cargo.lock` committed and `--locked` builds; `cargo audit` in CI; pinned GitHub Action SHAs; gitleaks in CI; dependabot; `#![forbid(unsafe_code)]` in every crate. | CI |
 | **SQL injection** | Every query binds its values; the few queries that interpolate text use compile-time constants only (marked `AssertSqlSafe`); `LIKE` input is escaped so wildcards are literal. | `search_treats_wildcards_literally…` |
 
+## Privacy and data retention
+
+**What is stored, and why.**
+
+| Data | Why | How long |
+|---|---|---|
+| Your GitHub id, login and avatar URL (`users`) | Sign-in, and to name you on bounties, payouts and disputes | Until you delete your account; the GitHub id stays (see below) |
+| Your linked Stellar address (`users.wallet`) | Paying you | Until you unlink it or delete your account |
+| Sessions (hashed ids) and wallet challenges | Keeping you signed in; proving you own a wallet | Deleted 7 days after they expire |
+| GitHub webhook delivery ids | Not processing a delivery twice | Deleted 30 days after a successful delivery; failed ones are kept so they can be redelivered |
+| Background jobs (their payloads can echo webhook data) | Doing work reliably | Deleted 14 days after they finish, 90 days after they give up |
+| AI reviews of PRs (can quote code and commit details) | Advisory review comments | Deleted 180 days after the review once every linked bounty is closed and paid and none was disputed |
+| Bounties, payouts, disputes (with evidence) and the audit log | Financial records of on-chain escrow | Kept indefinitely |
+
+The windows are configurable (`RETENTION_*` in [CONFIGURATION.md](CONFIGURATION.md)). The worker applies them once a day, and `escrowd prune` applies them on demand. Deletes run in batches of `RETENTION_BATCH_SIZE` rows so no statement holds long locks, and rows a non-terminal bounty, an unpaid payout or a dispute still needs are never removed.
+
+**Deleting your account.** Sign in again (within 15 minutes) and call `DELETE /me` with your CSRF token. It unlinks your wallet, signs you out on every device, removes your wallet challenges and webhook subscriptions, and anonymises your account: the login becomes `deleted-<short id>` and the avatar is removed. Your GitHub id stays on the row because payouts, disputes and the audit log refer to it; signing in with GitHub again later fills the profile back in. The request is refused while you have an open bounty you funded, an unpaid payout or an open dispute; wait until they are closed. On-chain data (addresses and amounts in contract events) is public and cannot be deleted. To request deletion without signing in, contact the operators of this deployment.
+
 ## Reporting a vulnerability
 
 Please do not open a public issue for a security problem. Contact the repository owners privately (GitHub's "Report a vulnerability" under the Security tab, if enabled).

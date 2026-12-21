@@ -678,7 +678,7 @@ async fn expired_and_forged_sessions_are_rejected(pool: PgPool) {
     assert_eq!(call(&e.app, Method::GET, "/auth/me", &s.hdrs(false), None).await.status, StatusCode::UNAUTHORIZED);
     let forged = [("cookie", format!("se_session={}", "ab".repeat(32)))];
     assert_eq!(call(&e.app, Method::GET, "/auth/me", &forged, None).await.status, StatusCode::UNAUTHORIZED);
-    let _ = sessions::purge_expired(&pool, Utc::now()).await;
+    let _ = sessions::prune_expired(&pool, Utc::now(), 100).await;
 }
 
 // ================= wallet linking =================
@@ -1927,8 +1927,6 @@ async fn large_bodies_are_refused(pool: PgPool) {
 // #319: only the maintainer wallet gets an `extend_deadline` transaction, and a bad date reads well.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn the_maintainer_can_ask_to_extend_the_deadline(pool: PgPool) {
-#[sqlx::test(migrator = "MIGRATOR")]
-async fn a_top_up_is_built_only_for_the_maintainer_of_an_open_bounty(pool: PgPool) {
     let e = env(pool.clone(), true, vec![]);
     fund(&e, 4, 3).await;
     let maintainer = signed_in(&e, 500, "maint", Some(seed::MAINTAINER_WALLET), false).await;
@@ -1949,6 +1947,14 @@ async fn a_top_up_is_built_only_for_the_maintainer_of_an_open_bounty(pool: PgPoo
     *e.txb.fail_with.lock().unwrap() = Some(escrow_chain::ChainError::Simulation("HostError: Error(Contract, #8)".into()));
     let bad = call(&e.app, Method::POST, uri, &maintainer.hdrs(true), body).await;
     assert_eq!((bad.status, bad.body["error"]["contractError"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("InvalidDeadline")));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_top_up_is_built_only_for_the_maintainer_of_an_open_bounty(pool: PgPool) {
+    let e = env(pool.clone(), true, vec![]);
+    fund(&e, 4, 3).await;
+    let maintainer = signed_in(&e, 500, "maint", Some(seed::MAINTAINER_WALLET), false).await;
+    let other = signed_in(&e, 501, "other", Some("GOTHERWALLET"), false).await;
     let path = "/bounties/4/top-up/build";
     let body = || Some(json!({ "amount": "25000000" }));
 
@@ -1967,4 +1973,96 @@ async fn a_top_up_is_built_only_for_the_maintainer_of_an_open_bounty(pool: PgPoo
     e.chain.set_status(4, BountyStatus::Released);
     let closed = call(&e.app, Method::POST, path, &maintainer.hdrs(true), body()).await;
     assert_eq!((closed.status, closed.body["error"]["code"].clone()), (StatusCode::CONFLICT, json!("not_open")));
+}
+
+// ================= account deletion (#18) =================
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn deleting_an_account_needs_csrf_and_a_recent_sign_in(pool: PgPool) {
+    let e = env(pool.clone(), true, vec![]);
+    let s = signed_in(&e, 42, "octocat", None, false).await;
+    let no_csrf = call(&e.app, Method::DELETE, "/me", &s.hdrs(false), None).await;
+    assert_eq!((no_csrf.status, no_csrf.body["error"]["code"].clone()), (StatusCode::FORBIDDEN, json!("csrf")));
+
+    sqlx::query("UPDATE sessions SET created_at = now() - interval '16 minutes'").execute(&pool).await.unwrap();
+    let stale = call(&e.app, Method::DELETE, "/me", &s.hdrs(true), None).await;
+    assert_eq!((stale.status, stale.body["error"]["code"].clone()), (StatusCode::FORBIDDEN, json!("reauth_required")));
+    assert_eq!(users::get(&pool, &s.user.id).await.unwrap().unwrap().github_login, "octocat", "nothing changed");
+
+    let anonymous = call(&e.app, Method::DELETE, "/me", &[], None).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn deleting_an_account_is_blocked_by_an_open_bounty_an_unpaid_payout_or_an_open_dispute(pool: PgPool) {
+    let e = env(pool.clone(), true, vec![]);
+    // the maintainer of an open bounty
+    fund(&e, 4, 3).await;
+    let maintainer = signed_in(&e, 500, "maint", None, false).await;
+    let r = call(&e.app, Method::DELETE, "/me", &maintainer.hdrs(true), None).await;
+    assert_eq!((r.status, r.body["error"]["code"].clone()), (StatusCode::CONFLICT, json!("account_in_use")));
+    assert!(r.body["error"]["message"].as_str().unwrap().contains("1 open bounty you funded"), "{}", r.text);
+
+    // a winner whose payout is still waiting for a wallet
+    payouts::create_pending(&pool, 4, 7, 900).await.unwrap().unwrap();
+    let winner = signed_in(&e, 900, "winner", None, false).await;
+    let r = call(&e.app, Method::DELETE, "/me", &winner.hdrs(true), None).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert!(r.body["error"]["message"].as_str().unwrap().contains("1 unpaid payout to you"), "{}", r.text);
+
+    // someone with an open dispute
+    disputes::create(&pool, 4, 901, "never reviewed").await.unwrap();
+    let disputer = signed_in(&e, 901, "disputer", None, false).await;
+    let r = call(&e.app, Method::DELETE, "/me", &disputer.hdrs(true), None).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert!(r.body["error"]["message"].as_str().unwrap().contains("1 open dispute you opened"), "{}", r.text);
+
+    for s in [&maintainer, &winner, &disputer] {
+        assert!(sessions::user_for(&pool, &escrow_core::security::hash_session_id(&s.cookie), Utc::now()).await.unwrap().is_some());
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn deleting_an_account_unlinks_the_wallet_revokes_sessions_and_anonymises_the_user(pool: PgPool) {
+    let e = env(pool.clone(), true, vec![]);
+    let s = signed_in(&e, 42, "octocat", Some("GDELETEDWALLET"), true).await;
+    sqlx::query("UPDATE users SET avatar_url = 'https://avatars.example/42' WHERE id = $1").bind(&s.user.id).execute(&pool).await.unwrap();
+    // a second device, and a pending wallet challenge
+    escrow_api::session::create(&e.db, &s.user.id, Utc::now()).await.unwrap();
+    sessions::create_challenge(&pool, "ch-1", &s.user.id, "GDELETEDWALLET", "msg", "nonce-1", Utc::now() + Duration::minutes(5))
+        .await
+        .unwrap();
+    // a closed, paid bounty does not block deletion and keeps pointing at the account
+    fund(&e, 4, 3).await;
+    sqlx::query("UPDATE bounties SET status = 'RELEASED', winner_github_id = 42").execute(&pool).await.unwrap();
+    let p = payouts::create_pending(&pool, 4, 7, 42).await.unwrap().unwrap();
+    sqlx::query("UPDATE payouts SET status = 'CONFIRMED' WHERE id = $1").bind(&p.id).execute(&pool).await.unwrap();
+
+    let r = call(&e.app, Method::DELETE, "/me", &s.hdrs(true), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body, json!({ "ok": true }));
+    let cleared = r.headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(cleared.starts_with("se_session=;") && cleared.contains("Max-Age=0"), "{cleared}");
+
+    let u = users::get(&pool, &s.user.id).await.unwrap().unwrap();
+    assert_eq!(u.github_login, users::anonymised_login(&s.user.id));
+    assert!(u.github_login.starts_with("deleted-") && u.github_login.len() == "deleted-".len() + 8);
+    assert_eq!((u.avatar_url, u.wallet, u.wallet_linked_at, u.is_admin), (None, None, None, false));
+    assert_eq!(u.github_id, 42, "payouts and disputes still refer to the account");
+
+    let left: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM sessions WHERE user_id = $1), (SELECT count(*) FROM wallet_challenges WHERE user_id = $1)",
+    )
+    .bind(&s.user.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, (0, 0), "every session and challenge is gone");
+    assert_eq!(call(&e.app, Method::GET, "/auth/me", &s.hdrs(false), None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(payouts::for_bounty(&pool, 4).await.unwrap().unwrap().winner_github_id, 42, "financial records are kept");
+
+    let entry = audit::recent(&pool, 1).await.unwrap().remove(0);
+    assert_eq!((entry.action.as_str(), entry.target.as_str()), ("user.deleted", format!("user:{}", s.user.id).as_str()));
+    assert_eq!(entry.data["walletUnlinked"], json!(true));
+    assert_eq!(entry.data["sessionsRevoked"], json!(2));
 }

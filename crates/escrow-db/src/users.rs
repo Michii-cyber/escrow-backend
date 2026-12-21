@@ -80,3 +80,59 @@ pub async fn clear_wallet<'e>(ex: impl PgExecutor<'e>, id: &str) -> Result<(), s
         .await
         .map(|_| ())
 }
+
+/// What stops an account from being deleted (#18): anything a payout or a dispute still needs the account for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct DeletionBlockers {
+    /// Bounties this account funded that are still `OPEN` or `DISPUTED`.
+    pub open_bounties: i64,
+    /// Payouts to this account that have not been paid (`CONFIRMED`) and can still be (a `FAILED` payout counts
+    /// only while its bounty is open).
+    pub unpaid_payouts: i64,
+    /// Disputes this account opened that are not resolved or rejected.
+    pub open_disputes: i64,
+}
+
+impl DeletionBlockers {
+    pub fn is_empty(&self) -> bool {
+        self.open_bounties == 0 && self.unpaid_payouts == 0 && self.open_disputes == 0
+    }
+}
+
+pub async fn deletion_blockers<'e>(ex: impl PgExecutor<'e>, user: &User) -> Result<DeletionBlockers, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT
+           (SELECT count(*) FROM bounties b
+             WHERE b.status IN ('OPEN', 'DISPUTED')
+               AND (b.maintainer_github_id = $1 OR ($2::TEXT IS NOT NULL AND b.maintainer = $2))) AS open_bounties,
+           (SELECT count(*) FROM payouts p JOIN bounties b ON b.id = p.bounty_id
+             WHERE p.winner_github_id = $1 AND p.status <> 'CONFIRMED'
+               AND (p.status <> 'FAILED' OR b.status IN ('OPEN', 'DISPUTED'))) AS unpaid_payouts,
+           (SELECT count(*) FROM disputes d
+             WHERE d.opened_by_github_id = $1 AND d.status IN ('requested', 'opened_onchain')) AS open_disputes",
+    )
+    .bind(user.github_id)
+    .bind(user.wallet.as_deref())
+    .fetch_one(ex)
+    .await
+}
+
+/// The login an anonymised account gets: `deleted-` and the last 8 characters of its (random) id.
+pub fn anonymised_login(id: &str) -> String {
+    format!("deleted-{}", &id[id.len().saturating_sub(8)..])
+}
+
+/// Account deletion (#18): replaces the login with [`anonymised_login`], drops the avatar, the wallet link and
+/// the admin flag. The row itself stays because payouts and disputes refer to its GitHub id. A later GitHub
+/// sign-in with the same account fills the profile in again.
+pub async fn anonymise<'e>(ex: impl PgExecutor<'e>, id: &str) -> Result<Option<User>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE users SET github_login = $2, avatar_url = NULL, wallet = NULL, wallet_linked_at = NULL, is_admin = FALSE,
+           updated_at = now()
+         WHERE id = $1 RETURNING {COLS}"
+    )))
+    .bind(id)
+    .bind(anonymised_login(id))
+    .fetch_optional(ex)
+    .await
+}

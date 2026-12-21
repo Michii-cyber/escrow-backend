@@ -2,6 +2,7 @@
 
 use crate::{error::EngineError, ports::ReviewScheduler};
 use chrono::{DateTime, Duration, Utc};
+use escrow_chain::ChainReader;
 use escrow_core::{
     BountyStatus, PayoutStatus, TokenRegistry,
     amounts::display,
@@ -137,6 +138,7 @@ pub async fn handle_issue_comment(d: &CommandDeps, ev: &IssueCommentEvent) -> Re
             ))
             .await?;
             Ok("extend-link".into())
+        }
         Command::Status => {
             let (label, text) = status_reply(d, ev).await?;
             reply(text).await?;

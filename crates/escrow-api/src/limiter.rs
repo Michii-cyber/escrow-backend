@@ -53,7 +53,7 @@ impl RateLimiter {
 }
 
 /// Counts one request for `key` against the budget shared by every instance (Postgres). Uses `local`
-/// instead when the shared store errors or does not answer within [`STORE_TIMEOUT`].
+/// instead when the shared store errors or does not answer within `STORE_TIMEOUT`.
 pub async fn check_shared(pool: &PgPool, local: &RateLimiter, key: &str, max: u32, now: Instant) -> bool {
     match tokio::time::timeout(STORE_TIMEOUT, rate_limits::hit(pool, key, i64::from(local.window_secs()))).await {
         Ok(Ok(hits)) => i64::from(hits) <= i64::from(max),

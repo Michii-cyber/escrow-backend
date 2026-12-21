@@ -15,13 +15,13 @@ use crate::{
         GithubCommenter, SyncDeps, announce_payout, dispute_comment_body, post_dispute_comment, refresh_bounty_card, send_refund_reminders,
     },
 };
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use escrow_chain::{ChainReader, ReleaseSigner};
+use escrow_core::config::Retention;
 use escrow_db::{
-    Db, Job,
-    housekeeping_metrics,
+    Db, Job, housekeeping_metrics,
     job_metrics::{self, Outcome},
-    jobs, sessions, webhooks,
+    jobs, reviews, sessions, webhooks,
 };
 use std::{
     future::Future,
@@ -52,6 +52,8 @@ pub struct PeriodicIntervals {
     /// Re-checks open linked PRs on GitHub for a merge whose webhook was missed.
     pub merge_recovery: Duration,
     pub housekeeping: Duration,
+    /// Retention windows for [`run_retention`]; the pass runs every `retention.interval_secs` (#18).
+    pub retention: Retention,
 }
 
 impl Default for PeriodicIntervals {
@@ -61,6 +63,7 @@ impl Default for PeriodicIntervals {
             alerts: Duration::from_secs(60),
             merge_recovery: Duration::from_secs(10 * 60),
             housekeeping: Duration::from_secs(6 * 3600),
+            retention: Retention::default(),
         }
     }
 }
@@ -338,6 +341,7 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken, intervals
     let mut alerts = tokio::time::interval(intervals.alerts);
     let mut merges = tokio::time::interval(intervals.merge_recovery);
     let mut housekeeping = tokio::time::interval(intervals.housekeeping);
+    let mut retention = tokio::time::interval(Duration::from_secs(intervals.retention.interval_secs));
     let mut solvency = tokio::time::interval(Duration::from_secs(3600));
     let mut rpc_metrics = tokio::time::interval(RPC_METRICS_EVERY);
     let mut pending_wallets = tokio::time::interval(Duration::from_secs(5 * 60));
@@ -367,7 +371,10 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken, intervals
                 }
             }
             _ = alerts.tick() => run_alerts_tick(&w).await,
-            _ = housekeeping.tick() => run_housekeeping(&w.db, Utc::now()).await,
+            _ = housekeeping.tick() => run_housekeeping(&w.db).await,
+            _ = retention.tick() => {
+                run_retention(&w.db, Utc::now(), &intervals.retention).await;
+            }
             _ = solvency.tick() => {
                 match run_solvency_checks(&w.db, w.chain.as_ref(), &w.alerts).await {
                     Ok(count) if count > 0 => tracing::info!(checks = count, "solvency checks completed"),
@@ -389,18 +396,63 @@ pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken, intervals
 
 /// One housekeeping pass (#341). Each step logs the rows it removed at info level, or its error at warn level with the
 /// step name, and adds to the shared counters behind `skillescrow_housekeeping_*` in `/metrics`. A failing step never
-/// stops the ones after it.
-pub async fn run_housekeeping(db: &Db, now: chrono::DateTime<Utc>) {
+/// stops the ones after it. Expired sessions and old jobs are removed by [`run_retention`] (#18).
+pub async fn run_housekeeping(db: &Db) {
     let pool = &db.pool;
-    let steps = [
-        ("sessions", sessions::purge_expired(pool, now).await),
-        ("wallet_challenges", sessions::purge_challenges(pool, now - ChronoDuration::days(1)).await),
-        ("jobs", jobs::purge_done(pool, now - ChronoDuration::days(7)).await),
-        // rate-limit windows older than a day are never read again (the shared limiter counts per window)
-        ("rate_limits", escrow_db::rate_limits::prune(pool, 86_400).await),
+    // rate-limit windows older than a day are never read again (the shared limiter counts per window)
+    let steps = vec![("rate_limits", escrow_db::rate_limits::prune(pool, 86_400).await)];
+    record_steps(db, &steps).await;
+}
+
+/// The rows each retention step removed, or the error that stopped it, in run order.
+pub type RetentionReport = Vec<(&'static str, Result<u64, sqlx::Error>)>;
+
+/// Runs `batch(limit)` until a batch removes fewer than `limit` rows, so no single DELETE holds its locks for
+/// long, and returns the total removed. Re-running it once the table is clean removes nothing.
+pub async fn drain_batches<F, Fut>(limit: i64, mut batch: F) -> Result<u64, sqlx::Error>
+where
+    F: FnMut(i64) -> Fut,
+    Fut: Future<Output = Result<u64, sqlx::Error>>,
+{
+    let limit = limit.max(1);
+    let mut total = 0;
+    loop {
+        let removed = batch(limit).await?;
+        total += removed;
+        if removed < limit.unsigned_abs() {
+            return Ok(total);
+        }
+    }
+}
+
+/// The data retention pass (#18), run daily by the worker and on demand by `escrowd prune`. Deletes, in batches of
+/// `policy.batch_size`: webhook deliveries processed without error, finished and dead jobs, expired sessions and
+/// wallet challenges, and AI reviews whose bounties are all closed, each once older than its window. Nothing a
+/// non-terminal bounty, an unpaid payout or a dispute still needs is removed (see [`reviews::prune_closed`]).
+/// Each step's count is logged and added to the `skillescrow_housekeeping_*` counters; a failing step never stops
+/// the ones after it.
+pub async fn run_retention(db: &Db, now: DateTime<Utc>, policy: &Retention) -> RetentionReport {
+    let pool = &db.pool;
+    let limit = i64::from(policy.batch_size);
+    let ago = |days: u32| now - ChronoDuration::days(i64::from(days));
+    let steps: RetentionReport = vec![
+        ("webhook_deliveries", drain_batches(limit, |l| webhooks::prune_delivered(pool, ago(policy.webhook_deliveries_days), l)).await),
+        ("jobs", drain_batches(limit, |l| jobs::prune_done(pool, ago(policy.done_jobs_days), l)).await),
+        ("dead_jobs", drain_batches(limit, |l| jobs::prune_dead(pool, ago(policy.dead_jobs_days), l)).await),
+        ("sessions", drain_batches(limit, |l| sessions::prune_expired(pool, ago(policy.expired_sessions_days), l)).await),
+        ("wallet_challenges", drain_batches(limit, |l| sessions::prune_challenges(pool, ago(policy.expired_sessions_days), l)).await),
+        ("ai_reviews", drain_batches(limit, |l| reviews::prune_closed(pool, ago(policy.ai_reviews_days), l)).await),
     ];
+    record_steps(db, &steps).await;
+    steps
+}
+
+/// Logs each step's outcome and adds it to the shared housekeeping counters (best effort).
+async fn record_steps(db: &Db, steps: &[(&'static str, Result<u64, sqlx::Error>)]) {
+    let pool = &db.pool;
     for (step, result) in steps {
-        let saved = match &result {
+        let step = *step;
+        let saved = match result {
             Ok(rows) => {
                 tracing::info!(step, rows_purged = rows, "housekeeping step done");
                 housekeeping_metrics::record_success(pool, step, *rows).await

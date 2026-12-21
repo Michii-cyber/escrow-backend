@@ -34,6 +34,23 @@ pub async fn retry_failed_delivery<'e>(ex: impl PgExecutor<'e>, id: &str) -> Res
         .map(|r| r.rows_affected() == 1)
 }
 
+/// Retention (#18): deletes up to `limit` deliveries received before `before` that were processed without
+/// an error. Failed and still-queued deliveries stay, so GitHub's "Redeliver" keeps working for them.
+pub async fn prune_delivered<'e>(ex: impl PgExecutor<'e>, before: DateTime<Utc>, limit: i64) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM webhook_deliveries WHERE id IN (
+             SELECT id FROM webhook_deliveries
+             WHERE processed_at IS NOT NULL AND error IS NULL AND received_at < $1
+             ORDER BY received_at LIMIT $2
+         )",
+    )
+    .bind(before)
+    .bind(limit)
+    .execute(ex)
+    .await
+    .map(|r| r.rows_affected())
+}
+
 pub async fn get_cursor<'e>(ex: impl PgExecutor<'e>, id: &str) -> Result<Option<IndexerCursor>, sqlx::Error> {
     sqlx::query_as("SELECT id, cursor, ledger, updated_at FROM indexer_cursors WHERE id = $1").bind(id).fetch_optional(ex).await
 }
@@ -115,6 +132,11 @@ pub mod subscriptions {
             .execute(ex)
             .await
             .map(|r| r.rows_affected() == 1)
+    }
+
+    /// Removes every subscription `user_id` (a GitHub id) created (account deletion).
+    pub async fn delete_for_user<'e>(ex: impl PgExecutor<'e>, user_id: i64) -> Result<u64, sqlx::Error> {
+        sqlx::query("DELETE FROM webhook_subscriptions WHERE created_by = $1").bind(user_id).execute(ex).await.map(|r| r.rows_affected())
     }
 
     pub async fn list_all<'e>(ex: impl PgExecutor<'e>, enabled_only: bool) -> Result<Vec<WebhookSubscription>, sqlx::Error> {

@@ -15,7 +15,7 @@ use escrow_engine::{
         CardOutcome, GithubCommenter, GithubNotifier, IssueCommenter, announce_payout, dispute_comment_body, post_dispute_comment,
         refresh_bounty_card, send_refund_reminders, sync_installations,
     },
-    worker::{WorkerDeps, handle_job, run_alerts_tick, run_queue, run_queue_with_lease},
+    worker::{WorkerDeps, drain_batches, handle_job, run_alerts_tick, run_queue, run_queue_with_lease, run_retention},
 };
 use escrow_github::{GithubError, InstallationInfo, RepoInfo};
 use escrow_payouts::Notifier;
@@ -885,4 +885,69 @@ async fn a_slow_job_extends_its_lease_so_no_second_worker_claims_it(pool: PgPool
     assert_eq!(runner.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "handler ran exactly once");
     let attempts: i32 = sqlx::query_scalar("SELECT attempts FROM jobs WHERE kind = 'review'").fetch_one(&pool).await.unwrap();
     assert_eq!(attempts, 1, "no second claim occurred");
+}
+
+// ================= data retention (#18) =================
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_retention_pass_drains_every_step_in_batches_and_is_idempotent(pool: PgPool) {
+    let db = escrow_db::Db::from_pool(pool.clone());
+    for i in 0..5 {
+        sqlx::query(
+            "INSERT INTO webhook_deliveries (id, event, received_at, processed_at) VALUES ($1, 'push', now() - interval '31 days', now())",
+        )
+        .bind(format!("d{i}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("INSERT INTO webhook_deliveries (id, event, received_at, processed_at) VALUES ('fresh', 'push', now(), now())")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (status, days) in [("done", 15), ("done", 15), ("done", 1), ("dead", 91), ("dead", 30)] {
+        sqlx::query("INSERT INTO jobs (kind, payload, status, updated_at) VALUES ('k', '{}', $1, now() - make_interval(days => $2))")
+            .bind(status)
+            .bind(days)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let policy = escrow_core::config::Retention { batch_size: 2, ..Default::default() };
+
+    let report = run_retention(&db, Utc::now(), &policy).await;
+    let counts: Vec<(&str, u64)> = report.iter().map(|(step, r)| (*step, *r.as_ref().unwrap())).collect();
+    assert_eq!(
+        counts,
+        [("webhook_deliveries", 5), ("jobs", 2), ("dead_jobs", 1), ("sessions", 0), ("wallet_challenges", 0), ("ai_reviews", 0)]
+    );
+    let left: (i64, i64) =
+        sqlx::query_as("SELECT (SELECT count(*) FROM webhook_deliveries), (SELECT count(*) FROM jobs)").fetch_one(&pool).await.unwrap();
+    assert_eq!(left, (1, 2), "rows inside their window stay");
+
+    let again = run_retention(&db, Utc::now(), &policy).await;
+    assert!(again.iter().all(|(_, r)| matches!(r, Ok(0))), "a second run removes nothing");
+
+    // every step is counted in the shared housekeeping metrics
+    let metrics = escrow_db::housekeeping_metrics::all(&pool).await.unwrap();
+    let purged = |step: &str| metrics.iter().find(|(s, series, _)| s == step && series == "rows_purged").map(|r| r.2);
+    let runs = |step: &str| metrics.iter().find(|(s, series, _)| s == step && series == "runs").map(|r| r.2);
+    assert_eq!((purged("webhook_deliveries"), runs("webhook_deliveries")), (Some(5), Some(2)));
+    assert_eq!((purged("ai_reviews"), runs("ai_reviews")), (Some(0), Some(2)));
+}
+
+#[tokio::test]
+async fn draining_stops_after_a_short_batch_and_on_the_first_error() {
+    let sizes = std::sync::Mutex::new(vec![3u64, 3, 1, 9]);
+    let total = drain_batches(3, |limit| {
+        assert_eq!(limit, 3);
+        let next = sizes.lock().unwrap().remove(0);
+        async move { Ok(next) }
+    })
+    .await
+    .unwrap();
+    assert_eq!(total, 7, "the short third batch ends the loop");
+
+    let err = drain_batches(3, |_| async { Err(sqlx::Error::PoolTimedOut) }).await.unwrap_err();
+    assert!(matches!(err, sqlx::Error::PoolTimedOut));
 }

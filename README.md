@@ -178,25 +178,26 @@ Run the web app against it by pointing its `API_INTERNAL_URL` at this server; it
 | Command | What it does |
 |---|---|
 | `escrowd serve` | The HTTP API only. |
-| `escrowd worker` | Indexer, relayer loop, job queue, hourly refund reminders, per-minute alert checks, daily housekeeping. |
+| `escrowd worker` | Indexer, relayer loop, job queue, hourly refund reminders, per-minute alert checks, housekeeping and the daily data retention pass. |
 | `escrowd all` | Both in one process: the simple single-host deployment. |
 | `escrowd doctor` | Checks configuration and every dependency, with fixes. Exits non-zero on a hard failure. |
 | `escrowd migrate` | Applies database migrations and exits. (`serve`/`worker`/`all` migrate on start unless `AUTO_MIGRATE=false`.) |
 | `escrowd sync-installations` | Reconciles GitHub App installations and repositories now. |
 | `escrowd reindex --from-ledger N` | Replays contract events from ledger N. Idempotent. |
+| `escrowd prune [--json]` | Runs the data retention pass now: deletes, in batches, the rows older than the `RETENTION_*` windows and prints the count per step. Safe to repeat. See [Privacy and data retention](docs/SECURITY.md#privacy-and-data-retention). |
 | `escrowd eval` | Scores the AI reviewer against 12 built-in cases, including prompt-injection attacks (needs `ANTHROPIC_API_KEY`; costs a few cents). |
 | `escrowd healthcheck` | Probes the local `/health`; exit 0 when healthy. Used by the container health check (the runtime image has no curl). |
 
 ## HTTP API
 
-29 operations, fully described in [`docs/openapi.yaml`](docs/openapi.yaml) (a test fails the build if the spec and the router disagree) and walked through with examples in [docs/API.md](docs/API.md).
+30 operations, fully described in [`docs/openapi.yaml`](docs/openapi.yaml) (a test fails the build if the spec and the router disagree) and walked through with examples in [docs/API.md](docs/API.md).
 
 | Area | Routes |
 |---|---|
 | Public | `GET /bounties` (filter, sort, paginate), `GET /bounties/{id}`, `GET /users/{login}`, `GET /config`, `GET /stats` |
 | Sign-in | `GET /auth/login`, `GET /auth/callback`, `GET /auth/me`, `POST /auth/logout` |
 | Wallet | `POST /wallet/challenge`, `POST /wallet/verify`, `DELETE /wallet` |
-| Me | `GET /me/earnings`, `GET /me/funded` |
+| Me | `GET /me/earnings`, `GET /me/funded`, `DELETE /me` |
 | Funding | `GET /intents/{id}`, `POST /intents/{id}/build`, `POST /tx/submit`, `POST /bounties/{id}/release/build`, `POST /bounties/{id}/refund/build`, `POST /bounties/{id}/extend/build` |
 | Admin | `GET /admin/disputes`, `POST /admin/disputes/{id}/open-onchain`, `…/resolve/build`, `…/reject`, `GET /admin/payouts`, `POST /admin/payouts/{id}/retry`, `GET /admin/status` |
 | GitHub | `POST /github/webhooks` |

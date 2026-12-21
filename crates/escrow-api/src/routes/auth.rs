@@ -22,7 +22,7 @@ use escrow_core::{
     },
     security::csrf_token,
 };
-use escrow_db::{bounties, users};
+use escrow_db::{audit, bounties, sessions, users, webhooks::subscriptions};
 use escrow_github::OAuthError;
 use escrow_payouts::on_wallet_linked;
 use serde::Deserialize;
@@ -194,4 +194,71 @@ pub async fn my_funded(State(s): State<AppState>, headers: HeaderMap) -> ApiResu
     let a = require_user(&s, &headers, false).await?;
     // the current wallet's bounties plus any recorded against this account (e.g. funded from an earlier wallet)
     Ok(Json(bounties::by_maintainer(&s.db.pool, a.user.wallet.as_deref(), a.user.github_id).await?).into_response())
+}
+
+/// `DELETE /me` (#18): deletes the signed-in account. Needs the CSRF token and a sign-in within the last
+/// [`session::RECENT_SIGN_IN_MINUTES`] minutes. Refused with `409 account_in_use` while the account has an open
+/// bounty, an unpaid payout or an open dispute. Otherwise, in one transaction: unlinks the wallet, removes every
+/// session, wallet challenge and webhook subscription of the account, and anonymises the user row (login
+/// `deleted-<short id>`, no avatar). The row stays because payouts and disputes refer to it.
+pub async fn delete_me(State(s): State<AppState>, Extension(ip): Extension<ClientIp>, headers: HeaderMap) -> ApiResult<Response> {
+    let a = require_user(&s, &headers, true).await?;
+    mutation_limit(&s, Some(&a), &ip, 5)?;
+    if !session::signed_in_recently(&s.db, &a.session_id, (s.now)()).await? {
+        return Err(ApiError::forbidden(
+            "reauth_required",
+            &format!("sign in again (within the last {} minutes) before deleting your account", session::RECENT_SIGN_IN_MINUTES),
+        ));
+    }
+    let mut tx = s.db.pool.begin().await?;
+    let blockers = users::deletion_blockers(&mut *tx, &a.user).await?;
+    if !blockers.is_empty() {
+        return Err(ApiError::conflict("account_in_use", &deletion_blocked_message(&blockers)));
+    }
+    subscriptions::delete_for_user(&mut *tx, a.user.github_id).await?;
+    sessions::delete_challenges_for_user(&mut *tx, &a.user.id).await?;
+    let revoked = sessions::delete_for_user(&mut *tx, &a.user.id).await?;
+    users::anonymise(&mut *tx, &a.user.id).await?;
+    audit::log(
+        &mut *tx,
+        &format!("user:{}", a.user.github_id),
+        "user.deleted",
+        &format!("user:{}", a.user.id),
+        &json!({ "walletUnlinked": a.user.wallet.is_some(), "sessionsRevoked": revoked }),
+    )
+    .await?;
+    tx.commit().await?;
+    let clearing: HeaderValue = clear_cookie(SESSION_COOKIE, s.cfg.secure_cookies).parse().expect("ascii");
+    Ok(([(header::SET_COOKIE, clearing)], Json(json!({ "ok": true }))).into_response())
+}
+
+/// What the person has to finish first, in words.
+fn deletion_blocked_message(b: &users::DeletionBlockers) -> String {
+    let mut open = Vec::new();
+    if b.open_bounties > 0 {
+        open.push(format!("{} open bount{} you funded", b.open_bounties, if b.open_bounties == 1 { "y" } else { "ies" }));
+    }
+    if b.unpaid_payouts > 0 {
+        open.push(format!("{} unpaid payout{} to you", b.unpaid_payouts, if b.unpaid_payouts == 1 { "" } else { "s" }));
+    }
+    if b.open_disputes > 0 {
+        open.push(format!("{} open dispute{} you opened", b.open_disputes, if b.open_disputes == 1 { "" } else { "s" }));
+    }
+    format!("your account cannot be deleted while it has {}; wait until they are closed", open.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_blocked_message_names_each_reason() {
+        let m = deletion_blocked_message(&users::DeletionBlockers { open_bounties: 1, unpaid_payouts: 2, open_disputes: 0 });
+        assert_eq!(
+            m,
+            "your account cannot be deleted while it has 1 open bounty you funded, 2 unpaid payouts to you; wait until they are closed"
+        );
+        let m = deletion_blocked_message(&users::DeletionBlockers { open_bounties: 0, unpaid_payouts: 0, open_disputes: 1 });
+        assert!(m.contains("1 open dispute you opened"), "{m}");
+    }
 }

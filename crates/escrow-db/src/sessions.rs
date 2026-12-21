@@ -30,8 +30,24 @@ pub async fn delete<'e>(ex: impl PgExecutor<'e>, hashed_id: &str) -> Result<(), 
     sqlx::query("DELETE FROM sessions WHERE id = $1").bind(hashed_id).execute(ex).await.map(|_| ())
 }
 
-pub async fn purge_expired<'e>(ex: impl PgExecutor<'e>, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
-    sqlx::query("DELETE FROM sessions WHERE expires_at <= $1").bind(now).execute(ex).await.map(|r| r.rows_affected())
+/// When the session was created, i.e. when its user signed in. `None` for an unknown session.
+pub async fn created_at<'e>(ex: impl PgExecutor<'e>, hashed_id: &str) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT created_at FROM sessions WHERE id = $1").bind(hashed_id).fetch_optional(ex).await
+}
+
+/// Signs the user out everywhere: every session of `user_id` is removed.
+pub async fn delete_for_user<'e>(ex: impl PgExecutor<'e>, user_id: &str) -> Result<u64, sqlx::Error> {
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1").bind(user_id).execute(ex).await.map(|r| r.rows_affected())
+}
+
+/// Retention (#18): deletes up to `limit` sessions that expired before `before`.
+pub async fn prune_expired<'e>(ex: impl PgExecutor<'e>, before: DateTime<Utc>, limit: i64) -> Result<u64, sqlx::Error> {
+    sqlx::query("DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE expires_at < $1 ORDER BY expires_at LIMIT $2)")
+        .bind(before)
+        .bind(limit)
+        .execute(ex)
+        .await
+        .map(|r| r.rows_affected())
 }
 
 pub async fn create_challenge<'e>(
@@ -72,6 +88,21 @@ pub async fn burn_challenge<'e>(ex: impl PgExecutor<'e>, id: &str, at: DateTime<
         .map(|r| r.rows_affected() == 1)
 }
 
-pub async fn purge_challenges<'e>(ex: impl PgExecutor<'e>, before: DateTime<Utc>) -> Result<u64, sqlx::Error> {
-    sqlx::query("DELETE FROM wallet_challenges WHERE expires_at <= $1").bind(before).execute(ex).await.map(|r| r.rows_affected())
+/// Retention (#18): deletes up to `limit` wallet challenges that expired before `before`.
+pub async fn prune_challenges<'e>(ex: impl PgExecutor<'e>, before: DateTime<Utc>, limit: i64) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM wallet_challenges WHERE id IN (
+             SELECT id FROM wallet_challenges WHERE expires_at < $1 ORDER BY expires_at LIMIT $2
+         )",
+    )
+    .bind(before)
+    .bind(limit)
+    .execute(ex)
+    .await
+    .map(|r| r.rows_affected())
+}
+
+/// Removes every wallet challenge of `user_id` (account deletion: the challenges name an address).
+pub async fn delete_challenges_for_user<'e>(ex: impl PgExecutor<'e>, user_id: &str) -> Result<u64, sqlx::Error> {
+    sqlx::query("DELETE FROM wallet_challenges WHERE user_id = $1").bind(user_id).execute(ex).await.map(|r| r.rows_affected())
 }

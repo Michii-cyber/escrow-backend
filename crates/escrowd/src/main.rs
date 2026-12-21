@@ -8,6 +8,7 @@
 //!   escrowd config   print the effective configuration, secrets redacted
 //!   escrowd migrate  apply database migrations
 //!   escrowd reindex  rebuild state from the chain
+//!   escrowd prune    delete data older than the retention windows (also run daily by the worker)
 //!   escrowd eval     score the AI reviewer against known cases (needs ANTHROPIC_API_KEY)
 
 mod doctor;
@@ -74,6 +75,12 @@ enum Cmd {
         #[arg(long, default_value = "text", value_parser = ["text", "json", "junit"])]
         format: String,
     },
+    /// Delete data older than the retention windows now, in batches (the worker also does this daily)
+    Prune {
+        /// Output the rows removed per step as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Verify the audit log hash chain
     AuditVerify {
         /// first sequence number to verify (1 for the whole table)
@@ -125,7 +132,7 @@ async fn main() -> Result<()> {
     }
     // fail fast with every problem listed, before touching the network
     let cfg = Config::from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
-    init_logging(cfg.log_format, matches!(cli.cmd, Cmd::Doctor { json: true } | Cmd::Config { json: true }));
+    init_logging(cfg.log_format, matches!(cli.cmd, Cmd::Doctor { json: true } | Cmd::Config { json: true } | Cmd::Prune { json: true }));
 
     // Log configuration warnings at startup
     for warning in &cfg.warnings {
@@ -150,6 +157,7 @@ async fn main() -> Result<()> {
         Cmd::Reindex { from_ledger } => run::reindex(runtime::connect(cfg, auto_migrate()).await?, from_ledger).await,
         Cmd::Reconcile { dry_run, apply, json } => run::reconcile(runtime::connect(cfg, auto_migrate()).await?, dry_run, apply, json).await,
         Cmd::Eval { format } => run::eval(&cfg, &format).await,
+        Cmd::Prune { json } => run::prune(runtime::connect(cfg, auto_migrate()).await?, json).await,
         Cmd::AuditVerify { from_seq } => {
             let rt = runtime::connect(cfg, auto_migrate()).await?;
             match escrow_db::audit::verify(&rt.db.pool, from_seq).await {

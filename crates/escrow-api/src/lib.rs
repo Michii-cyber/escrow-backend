@@ -109,6 +109,7 @@ pub fn router(state: AppState) -> Router {
         .route("/wallet/challenge", post(auth::wallet_challenge))
         .route("/wallet/verify", post(auth::wallet_verify))
         .route("/wallet", delete(auth::wallet_unlink))
+        .route("/me", delete(auth::delete_me))
         .route("/me/earnings", get(auth::my_earnings))
         .route("/me/funded", get(auth::my_funded))
         .nest("/me/webhooks", subscriptions::router())
