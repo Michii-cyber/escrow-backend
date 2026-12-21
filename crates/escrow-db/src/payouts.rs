@@ -203,7 +203,7 @@ pub async fn confirm_from_chain<'e>(ex: impl PgExecutor<'e>, bounty_id: i64, tx_
 
 /// A deferred release remains claimable until its Claimed event arrives.
 pub async fn defer_from_chain_returning<'e>(ex: impl PgExecutor<'e>, bounty_id: i64, tx_hash: &str, winner: &str) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as("WITH prior AS (SELECT id, status FROM payouts WHERE bounty_id = $1 AND winner_address = $3 AND status IN ('PENDING_WALLET','QUEUED','SUBMITTED','AWAITING_MAINTAINER')), upd AS (UPDATE payouts SET status = 'AWAITING_MAINTAINER', tx_hash = $2, winner_address = $3, next_attempt_at = NULL, updated_at = now() WHERE bounty_id = $1 AND winner_address = $3 AND status IN ('PENDING_WALLET','QUEUED','SUBMITTED','AWAITING_MAINTAINER') RETURNING id) SELECT p.id, p.status FROM prior p JOIN upd u ON u.id = p.id")
+    sqlx::query_as("WITH prior AS (SELECT id, status FROM payouts WHERE bounty_id = $1 AND (winner_address IS NULL OR winner_address = $3) AND status IN ('PENDING_WALLET','QUEUED','SUBMITTED','AWAITING_MAINTAINER')), upd AS (UPDATE payouts SET status = 'AWAITING_MAINTAINER', tx_hash = $2, winner_address = $3, next_attempt_at = NULL, updated_at = now() WHERE bounty_id = $1 AND (winner_address IS NULL OR winner_address = $3) AND status IN ('PENDING_WALLET','QUEUED','SUBMITTED','AWAITING_MAINTAINER') RETURNING id) SELECT p.id, p.status FROM prior p JOIN upd u ON u.id = p.id")
         .bind(bounty_id).bind(tx_hash).bind(winner).fetch_all(ex).await
 }
 
