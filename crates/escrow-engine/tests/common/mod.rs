@@ -127,6 +127,12 @@ pub fn released_split(id: u64, winners: &[(&str, i128)], deferred: &[&str], ledg
 pub fn claimed(id: u64, winner: &str, net: i128, ledger: u32, n: u32) -> RawEvent {
     raw("claimed", id, map(vec![("winner", a(winner)), ("net", i128v(net))]), ledger, n)
 }
+pub fn released_deferred(id: u64, winner: &str, caller: &str, ledger: u32, n: u32) -> RawEvent {
+    raw("released", id, map(vec![
+        ("winner", a(winner)), ("net", i128v(48_500_000)), ("fee", i128v(1_500_000)),
+        ("caller", a(caller)), ("deferred", ScVal::Bool(true)), ("pr_number", ScVal::U64(7)),
+    ]), ledger, n)
+}
 pub fn refunded(id: u64, ledger: u32, n: u32) -> RawEvent {
     raw("refunded", id, map(vec![("amount", i128v(50_000_000))]), ledger, n)
 }
