@@ -183,7 +183,7 @@ pub async fn announce_payout(d: &SyncDeps, bounty_id: i64) -> Result<bool, Engin
             let state = if p.status == "AWAITING_MAINTAINER" { " (claimable after trustline is available)" } else { "" };
             lines.push(format!("- {}: **{} {}**{}", short, display(amount, 2), d.tokens.symbol_for(&b.token), state));
         }
-        (format!("**Split payout recorded for this bounty.**\n{}\n[Transaction {}…]({})", lines.join("\n"), &tx[..tx.len().min(8)], d.explorer(tx)), b.issue_number)
+        (format!("**Paid out to the following split winners:**\n{}\n[Transaction {}…]({})", lines.join("\n"), &tx[..tx.len().min(8)], d.explorer(tx)), b.issue_number)
     } else {
         let Some(winner) = b.winner_address.as_deref() else { return Ok(false); };
         let payout = payouts::for_bounty(&d.db.pool, b.id).await?;
