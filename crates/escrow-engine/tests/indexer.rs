@@ -547,20 +547,29 @@ async fn released_split_records_two_and_five_winners(pool: PgPool) {
     let w = World::new(pool.clone());
     tracked_repo(&w).await;
     let m = addr(1);
+    let mut ledger = 100u32;
     for (bounty_id, count_winners) in [(4u64, 2usize), (5u64, 5usize)] {
-        let ledger = 100 + bounty_id as u32;
         w.events.push_page(vec![funded(&fund(bounty_id, &m, bounty_id), ledger, 1)], &event_id(ledger, 1), ledger);
         poll_once(&w.indexer()).await.unwrap();
         let winners = (10..10 + count_winners as u8).map(|seed| (addr(seed), 10_000_000i128 + i128::from(seed))).collect::<Vec<_>>();
         let refs = winners.iter().map(|(address, amount)| (address.as_str(), *amount)).collect::<Vec<_>>();
         let deferred = if count_winners == 5 { vec![winners[4].0.as_str()] } else { vec![] };
-        let release_ledger = 120 + bounty_id as u32;
+        let fund_ledger = ledger;
+        ledger += 10;
+        let release_ledger = ledger;
+        ledger += 10;
         w.events.push_page(vec![released_split(bounty_id, &refs, &deferred, release_ledger, 1)], &event_id(release_ledger, 1), release_ledger);
         assert_eq!(poll_once(&w.indexer()).await.unwrap().applied, 1);
         assert_eq!(bounties::get(&pool, bounty_id as i64).await.unwrap().unwrap().status, "RELEASED");
         let rows = payouts::all_for_bounty(&pool, bounty_id as i64).await.unwrap();
         assert_eq!(rows.len(), count_winners);
         assert!(rows.iter().all(|p| p.payout_amount.is_some() && p.winner_address.is_some()));
+        assert!(escrow_engine::sync::announce_payout(&w.sync(), bounty_id as i64).await.unwrap());
+        let comment = w.gh.bodies().last().cloned().unwrap();
+        for (address, _) in &winners {
+            let short = format!("{}…{}", &address[..6], &address[address.len()-4..]);
+            assert!(comment.contains(&short), "paid comment should list {address}: {comment}");
+        }
         if count_winners == 5 {
             assert_eq!(rows.iter().filter(|p| p.status == "AWAITING_MAINTAINER").count(), 1);
         }
