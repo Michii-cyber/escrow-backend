@@ -1,6 +1,6 @@
 //! Decoding of the contract's events (see `contracts/bounty_escrow/src/events.rs`).
 //!
-//! The five lifecycle events change what we show and `fees_withdrawn` goes to the audit log; `config`,
+//! Lifecycle and settlement events change what we show and `fees_withdrawn` goes to the audit log; `config`,
 //! `paused`, `unpaused` and `upgraded` are recognised and ignored. A *tracked* event that is malformed is an
 //! error, never a silent skip: the indexer would rather stop and alert than index something wrong.
 
