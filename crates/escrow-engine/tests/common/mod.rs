@@ -104,7 +104,7 @@ pub fn released(id: u64, winner: &str, caller: &str, ledger: u32, n: u32) -> Raw
     raw(
         "released",
         id,
-        map(vec![("winner", a(winner)), ("net", i128v(48_500_000)), ("fee", i128v(1_500_000)), ("caller", a(caller))]),
+        map(vec![("winner", a(winner)), ("net", i128v(48_500_000)), ("fee", i128v(1_500_000)), ("caller", a(caller)), ("deferred", ScVal::Bool(false)), ("pr_number", ScVal::U64(7))]),
         ledger,
         n,
     )
