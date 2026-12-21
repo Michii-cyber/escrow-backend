@@ -199,7 +199,7 @@ pub async fn apply_event(conn: &mut PgConnection, ev: &ChainEvent, meta: &EventM
             disputes::mark_expired(&mut *conn, id).await?;
         }
         ChainEvent::Claimed { winner, .. } => {
-            if status != escrow_core::BountyStatus::Released { return Ok(Outcome::Anomaly); }
+            if !matches!(status, escrow_core::BountyStatus::Released | escrow_core::BountyStatus::Resolved) { return Ok(Outcome::Anomaly); }
             let confirmed = payouts::confirm_claimed_from_chain_returning(&mut *conn, id, meta.tx_hash, winner).await?;
             if confirmed.is_empty() { return Ok(Outcome::Anomaly); }
             for (payout_id, prev_status) in confirmed {
@@ -221,11 +221,23 @@ pub async fn apply_event(conn: &mut PgConnection, ev: &ChainEvent, meta: &EventM
             bounties::apply_disputed(&mut *conn, id, meta.event_id).await?;
             disputes::mark_opened_onchain(&mut *conn, id).await?;
         }
-        ChainEvent::Resolved { winner, .. } => {
+        ChainEvent::Resolved { winner, winner_deferred, .. } => {
             if status != escrow_core::BountyStatus::Disputed {
                 return Ok(Outcome::Anomaly);
             }
             bounties::apply_resolved(&mut *conn, id, meta.event_id, meta.tx_hash, winner.as_deref()).await?;
+            if let Some(winner) = winner {
+                let changed = if *winner_deferred {
+                    payouts::defer_from_chain_returning(&mut *conn, id, meta.tx_hash, winner).await?
+                } else {
+                    payouts::confirm_from_chain_returning(&mut *conn, id, meta.tx_hash, winner).await?
+                };
+                for (payout_id, prev_status) in changed {
+                    let to = if *winner_deferred { "AWAITING_MAINTAINER" } else { "CONFIRMED" };
+                    audit::log(&mut *conn, "indexer", "payout.confirmed", &format!("payout:{payout_id}"),
+                        &json!({ "from": prev_status, "to": to, "txHash": meta.tx_hash, "deferred": winner_deferred })).await?;
+                }
+            }
             disputes::mark_resolved(&mut *conn, id).await?;
             disputes::promote_pending_resolutions_for_bounty(&mut *conn, id).await?;
         }
