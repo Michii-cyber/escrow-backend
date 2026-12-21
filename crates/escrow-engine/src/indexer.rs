@@ -176,7 +176,7 @@ pub async fn apply_event(conn: &mut PgConnection, ev: &ChainEvent, meta: &EventM
             for recipient in split {
                 let github_id = users::by_wallet(&mut *conn, &recipient.winner).await?.map(|u| u.github_id);
                 let is_deferred = deferred.iter().any(|address| address == &recipient.winner);
-                payouts::create_split_confirmed(&mut *conn, id, b.issue_number, github_id, &recipient.winner,
+                payouts::create_split_confirmed(&mut *conn, id, 0, github_id, &recipient.winner,
                     recipient.amount, meta.tx_hash, is_deferred).await?;
             }
             bounties::apply_released_split(&mut *conn, id, meta.event_id, meta.tx_hash).await?;
